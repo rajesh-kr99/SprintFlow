@@ -1,0 +1,39 @@
+modules:
+  jira:globalPage:
+    - key: sprintflow-global-page
+      resource: main
+      resolver:
+        function: resolver
+      title: SprintFlow
+
+  jira:projectPage:
+    - key: sprintflow-project-page
+      resource: main
+      resolver:
+        function: resolver
+      title: SprintFlow
+
+  function:
+    - key: resolver
+      handler: index.handler
+
+resources:
+  - key: main
+    path: static/hello-world/build
+
+permissions:
+  scopes:
+    - read:jira-work
+    - read:jira-user
+    - read:board-scope:jira-software
+    - read:sprint:jira-software
+    - read:issue:jira-software
+    - read:epic:jira-software
+    - read:project:jira
+    - read:issue-details:jira
+    - read:jql:jira
+
+app:
+  runtime:
+    name: nodejs24.x
+  id: ari:cloud:ecosystem::app/f9592015-1c2b-42a7-a9a5-1c66d47a52dc
