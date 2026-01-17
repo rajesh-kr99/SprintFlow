@@ -760,12 +760,31 @@ function App() {
         }
       };
 
+      // Build tooltip content - only show non-empty fields
+      const tooltipFields = [];
+      // For external nodes, show their project/status info
+      if (node.isExternal && node.projectKey) tooltipFields.push({ label: 'Project', value: node.projectKey });
+      if (node.priority) tooltipFields.push({ label: 'Priority', value: node.priority });
+      if (node.assigneeDisplayName) tooltipFields.push({ label: 'Assignee', value: node.assigneeDisplayName });
+      if (node.reporterDisplayName) tooltipFields.push({ label: 'Reporter', value: node.reporterDisplayName });
+      if (node.dueDate) tooltipFields.push({ label: 'Due Date', value: new Date(node.dueDate).toLocaleDateString() });
+      if (node.storyPoints) tooltipFields.push({ label: 'Story Points', value: node.storyPoints });
+      if (node.labels && node.labels.length > 0) tooltipFields.push({ label: 'Labels', value: node.labels.join(', ') });
+      if (node.components && node.components.length > 0) tooltipFields.push({ label: 'Components', value: node.components.join(', ') });
+      if (node.epicKey) {
+        const epicInfo = graphData?.epics?.find(e => e.epicKey === node.epicKey);
+        tooltipFields.push({ label: 'Epic', value: epicInfo ? `${node.epicKey}: ${epicInfo.epicName}` : node.epicKey });
+      }
+      if (node.descriptionSnippet) tooltipFields.push({ label: 'Description', value: node.descriptionSnippet });
+      // Always show status in tooltip for context
+      if (node.statusName) tooltipFields.push({ label: 'Status', value: node.statusName });
+
       return {
         id: node.key,
         position: { x: pos.x, y: pos.y },
         data: {
           label: (
-            <div className="rf-node-content">
+            <div className="rf-node-content rf-node-hoverable">
               <div className="rf-node-header">
                 <span 
                   className="rf-issue-type-badge"
@@ -801,6 +820,17 @@ function App() {
                 )}
               </div>
               <div className="rf-node-summary">{node.summary || ''}</div>
+              {/* CSS Hover Tooltip - always rendered, shown on hover via CSS */}
+              {tooltipFields.length > 0 && (
+                <div className="rf-node-tooltip">
+                  {tooltipFields.map((field, idx) => (
+                    <div key={idx} className="rf-tooltip-row">
+                      <span className="rf-tooltip-label">{field.label}:</span>
+                      <span className="rf-tooltip-value">{field.value}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           ),
           projectKey: pos.projectKey,

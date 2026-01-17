@@ -646,6 +646,13 @@ interface JiraIssueWithSprint {
       inwardIssue?: { key: string; fields?: { status?: { name: string; statusCategory?: { key: string } }; summary?: string; issuetype?: { name: string } } };
       outwardIssue?: { key: string; fields?: { status?: { name: string; statusCategory?: { key: string } }; summary?: string; issuetype?: { name: string } } };
     }>;
+    // Additional fields for hover tooltip
+    priority?: { name: string };
+    labels?: string[];
+    components?: Array<{ name: string }>;
+    reporter?: { displayName: string };
+    description?: any;  // ADF format or string
+    customfield_10016?: number;  // Story Points (common field ID)
   };
 }
 
@@ -665,7 +672,7 @@ interface SearchResponse {
   maxResults: number;
 }
 
-const GRAPH_FIELDS = 'summary,issuetype,status,assignee,duedate,project,sprint,parent,issuelinks';
+const GRAPH_FIELDS = 'summary,issuetype,status,assignee,duedate,project,sprint,parent,issuelinks,priority,labels,components,reporter,description,customfield_10016';
 
 // Issue cache to avoid re-fetching same issues across multiple sprints
 const issueCache = new Map<string, { issue: JiraIssueWithSprint; timestamp: number }>();
@@ -816,6 +823,33 @@ function issueToNode(issue: JiraIssueWithSprint, sprintIds: number[], isExternal
     }
   }
 
+  // Extract description snippet (first 150 chars, strip ADF formatting)
+  let descriptionSnippet: string | undefined;
+  if (issue.fields.description) {
+    // Handle ADF (Atlassian Document Format) - extract text content
+    if (typeof issue.fields.description === 'object' && issue.fields.description.content) {
+      const textParts: string[] = [];
+      const extractText = (node: any) => {
+        if (node.type === 'text' && node.text) {
+          textParts.push(node.text);
+        }
+        if (node.content && Array.isArray(node.content)) {
+          node.content.forEach(extractText);
+        }
+      };
+      extractText(issue.fields.description);
+      descriptionSnippet = textParts.join(' ').slice(0, 150);
+    } else if (typeof issue.fields.description === 'string') {
+      descriptionSnippet = issue.fields.description.slice(0, 150);
+    }
+    if (descriptionSnippet && descriptionSnippet.length === 150) {
+      descriptionSnippet += '...';
+    }
+  }
+
+  // Extract story points (customfield_10016 is common, but varies by instance)
+  const storyPoints = issue.fields.customfield_10016 as number | undefined;
+
   return {
     key: issue.key,
     summary: issue.fields.summary,
@@ -829,7 +863,14 @@ function issueToNode(issue: JiraIssueWithSprint, sprintIds: number[], isExternal
     projectKey: issue.fields.project?.key,
     isExternal,
     riskFlags: [],  // Will be calculated after all nodes and edges are built
-    epicKey
+    epicKey,
+    // Additional fields for hover tooltip
+    priority: issue.fields.priority?.name,
+    labels: issue.fields.labels || [],
+    components: issue.fields.components?.map((c: any) => c.name) || [],
+    reporterDisplayName: issue.fields.reporter?.displayName,
+    storyPoints,
+    descriptionSnippet
   };
 }
 

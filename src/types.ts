@@ -17,6 +17,13 @@ export interface Node {
   isExternal?: boolean;
   riskFlags?: string[];  // BLOCKED, NO_ASSIGNEE, DUE_SOON
   epicKey?: string;      // Parent epic key, or undefined if no epic
+  // Additional fields for hover tooltip
+  priority?: string;
+  labels?: string[];
+  components?: string[];
+  reporterDisplayName?: string;
+  storyPoints?: number;
+  descriptionSnippet?: string;
 }
 
 export interface Edge {

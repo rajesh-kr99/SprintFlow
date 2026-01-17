@@ -908,6 +908,75 @@ a.rf-node-key:hover {
   margin-bottom: 4px;
 }
 
+/* Hover Tooltip Styles */
+.rf-node-tooltip {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  margin-top: 8px;
+  background: #172B4D;
+  color: #FFFFFF;
+  border-radius: 6px;
+  padding: 10px 12px;
+  min-width: 220px;
+  max-width: 320px;
+  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.25);
+  z-index: 10000;
+  font-size: 11px;
+  /* Hidden by default */
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.15s ease-out, visibility 0.15s ease-out;
+}
+
+/* Show tooltip on hover */
+.rf-node-hoverable:hover .rf-node-tooltip {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* Bring hovered node to front so tooltip isn't behind other nodes */
+.react-flow__node:hover {
+  z-index: 10000 !important;
+}
+
+/* Ensure React Flow nodes allow overflow for tooltips */
+.react-flow__node {
+  overflow: visible !important;
+}
+
+.react-flow__node-default {
+  overflow: visible !important;
+}
+
+.rf-tooltip-row {
+  display: flex;
+  margin-bottom: 6px;
+  line-height: 1.4;
+}
+
+.rf-tooltip-row:last-child {
+  margin-bottom: 0;
+}
+
+.rf-tooltip-label {
+  color: #B3BAC5;
+  font-weight: 500;
+  min-width: 80px;
+  flex-shrink: 0;
+}
+
+.rf-tooltip-value {
+  color: #FFFFFF;
+  word-break: break-word;
+}
+
+/* Make node content relative for tooltip positioning */
+.rf-node-content {
+  position: relative;
+}
+
 .rf-node-status {
   font-size: 10px;
   color: #6B778C;
