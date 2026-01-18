@@ -1,5 +1,5 @@
 import Resolver from '@forge/resolver';
-import api, { route, Response as ForgeResponse } from '@forge/api';
+import api, { route, Response as ForgeResponse, storage } from '@forge/api';
 import { Node, Edge, Epic, EpicGroup, GraphResponse } from './types';
 
 const resolver = new Resolver();
@@ -7,6 +7,26 @@ const resolver = new Resolver();
 // ============================================================================
 // Type Definitions (declared early for cache typing)
 // ============================================================================
+
+// Available field for "More Filters" feature
+interface AvailableField {
+  id: string;        // e.g., "labels", "customfield_10001"
+  name: string;      // Human-readable name
+  type: 'text' | 'select' | 'multi-select' | 'user' | 'date' | 'number';
+  searchable: boolean;
+}
+
+// User-saved configuration
+interface SavedConfig {
+  selectedProjects: string[];
+  selectedSprints: number[];
+  selectedEpicStatuses: string[];
+  selectedStoryStatuses: string[];
+  selectedBugStatuses: string[];
+  additionalFilters: Array<{ fieldId: string; fieldName: string; operator: string; value: string }>;
+  savedAt: string;
+}
+
 interface JiraProject {
   id: string;
   key: string;
@@ -125,6 +145,211 @@ resolver.define('getProjects', async (): Promise<{ success: boolean; data?: Jira
   } catch (error) {
     console.error('getProjects error:', error);
     return { success: false, error: error instanceof Error ? error.message : 'Unknown error fetching projects' };
+  }
+});
+
+// ============================================================================
+// 1b. getFixVersions - Get all fix versions across projects
+// ============================================================================
+interface JiraVersion {
+  id: string;
+  name: string;
+  description?: string;
+  archived: boolean;
+  released: boolean;
+  releaseDate?: string;
+  projectId: number;
+}
+
+interface VersionResponse {
+  values: JiraVersion[];
+  startAt: number;
+  maxResults: number;
+  total: number;
+  isLast: boolean;
+}
+
+interface FixVersionOption {
+  id: string;
+  name: string;
+  projectId: number;
+  projectKey: string;
+  released: boolean;
+  releaseDate?: string;
+}
+
+async function fetchVersionsForProject(projectKey: string): Promise<FixVersionOption[]> {
+  const versions: FixVersionOption[] = [];
+  let startAt = 0;
+  const maxResults = 50;
+  let hasMore = true;
+
+  while (hasMore) {
+    const queryParams = new URLSearchParams({
+      startAt: String(startAt),
+      maxResults: String(maxResults)
+    });
+    
+    const response = await api.asUser().requestJira(
+      route`/rest/api/3/project/${projectKey}/version?${queryParams}`,
+      { headers: { 'Accept': 'application/json' } }
+    );
+    const data = await handleJiraResponse<VersionResponse>(response);
+
+    for (const v of data.values) {
+      // Only include non-archived versions
+      if (!v.archived) {
+        versions.push({
+          id: v.id,
+          name: v.name,
+          projectId: v.projectId,
+          projectKey: projectKey,
+          released: v.released,
+          releaseDate: v.releaseDate
+        });
+      }
+    }
+
+    startAt += data.values.length;
+    hasMore = !data.isLast && data.values.length > 0;
+  }
+
+  return versions;
+}
+
+resolver.define('getFixVersions', async (): Promise<{ success: boolean; data?: FixVersionOption[]; error?: string }> => {
+  try {
+    // First get all projects
+    let projects: JiraProject[];
+    if (cache.projects && isCacheValid(cache.projects.timestamp)) {
+      projects = cache.projects.data;
+    } else {
+      projects = await fetchAllProjects();
+      cache.projects = { data: projects, timestamp: Date.now() };
+    }
+
+    // Fetch versions for all projects in parallel
+    const versionPromises = projects.map(p => 
+      fetchVersionsForProject(p.key).catch(err => {
+        console.warn(`Failed to fetch versions for ${p.key}:`, err);
+        return [] as FixVersionOption[];
+      })
+    );
+    
+    const versionArrays = await Promise.all(versionPromises);
+    const allVersions = versionArrays.flat();
+
+    // Deduplicate by id (in case same version appears somehow)
+    const uniqueVersions = Array.from(
+      new Map(allVersions.map(v => [v.id, v])).values()
+    );
+
+    // Sort by name
+    uniqueVersions.sort((a, b) => a.name.localeCompare(b.name));
+
+    return { success: true, data: uniqueVersions };
+  } catch (error) {
+    console.error('getFixVersions error:', error);
+    return { success: false, error: error instanceof Error ? error.message : 'Unknown error fetching fix versions' };
+  }
+});
+
+// ============================================================================
+// 1c. getStatusesForProjects - Get workflow statuses by issue type for projects
+// ============================================================================
+interface ProjectStatusesResponse {
+  self: string;
+  id: string;
+  name: string;
+  subtask: boolean;
+  statuses: Array<{
+    self: string;
+    id: string;
+    name: string;
+    statusCategory: {
+      self: string;
+      id: number;
+      key: string;
+      colorName: string;
+      name: string;
+    };
+  }>;
+}
+
+interface StatusesByIssueType {
+  epicStatuses: string[];
+  storyStatuses: string[];
+  bugStatuses: string[];
+}
+
+resolver.define('getStatusesForProjects', async (req): Promise<{ success: boolean; data?: StatusesByIssueType; error?: string }> => {
+  try {
+    const { projectKeys } = req.payload as { projectKeys: string[] };
+
+    if (!projectKeys || projectKeys.length === 0) {
+      return { success: false, error: 'projectKeys array is required' };
+    }
+
+    console.log(`getStatusesForProjects: fetching statuses for ${projectKeys.length} projects`);
+
+    // Fetch statuses for all projects in parallel
+    const statusPromises = projectKeys.map(async (projectKey) => {
+      try {
+        const response = await api.asUser().requestJira(
+          route`/rest/api/3/project/${projectKey}/statuses`,
+          { headers: { 'Accept': 'application/json' } }
+        );
+        
+        if (!response.ok) {
+          console.warn(`Failed to fetch statuses for ${projectKey}: ${response.status}`);
+          return null;
+        }
+        
+        const data = await response.json() as ProjectStatusesResponse[];
+        return data;
+      } catch (err) {
+        console.warn(`Error fetching statuses for ${projectKey}:`, err);
+        return null;
+      }
+    });
+
+    const allProjectStatuses = await Promise.all(statusPromises);
+
+    // Aggregate statuses by issue type
+    const epicStatusSet = new Set<string>();
+    const storyStatusSet = new Set<string>();
+    const bugStatusSet = new Set<string>();
+
+    for (const projectStatuses of allProjectStatuses) {
+      if (!projectStatuses) continue;
+      
+      for (const issueType of projectStatuses) {
+        const typeName = issueType.name.toLowerCase();
+        const statuses = issueType.statuses.map(s => s.name);
+        
+        if (typeName === 'epic') {
+          statuses.forEach(s => epicStatusSet.add(s));
+        } else if (typeName === 'story' || typeName === 'task' || typeName === 'sub-task' || typeName === 'subtask') {
+          statuses.forEach(s => storyStatusSet.add(s));
+        } else if (typeName === 'bug') {
+          statuses.forEach(s => bugStatusSet.add(s));
+        }
+      }
+    }
+
+    // Convert to sorted arrays
+    const result: StatusesByIssueType = {
+      epicStatuses: Array.from(epicStatusSet).sort(),
+      storyStatuses: Array.from(storyStatusSet).sort(),
+      bugStatuses: Array.from(bugStatusSet).sort()
+    };
+
+    console.log(`getStatusesForProjects: found ${result.epicStatuses.length} epic, ${result.storyStatuses.length} story, ${result.bugStatuses.length} bug statuses`);
+
+    return { success: true, data: result };
+  } catch (error) {
+    console.error('getStatusesForProjects error:', error);
+    return { success: false, error: error instanceof Error ? error.message : 'Unknown error fetching statuses' };
   }
 });
 
@@ -624,6 +849,185 @@ resolver.define('getSprintsForProjects', async (req): Promise<{ success: boolean
 });
 
 // ============================================================================
+// 3d. getSprintsForFixVersions - Get sprints based on issues in fix versions
+// ============================================================================
+/**
+ * Fetches sprints that contain issues associated with the specified fix versions.
+ * This uses JQL to find issues with those fix versions, then extracts their sprint IDs.
+ */
+resolver.define('getSprintsForFixVersions', async (req): Promise<{ success: boolean; data?: MultiProjectSprintOption[]; error?: string }> => {
+  try {
+    const { fixVersionIds } = req.payload as { fixVersionIds: string[] };
+
+    if (!fixVersionIds || fixVersionIds.length === 0) {
+      return { success: false, error: 'fixVersionIds array is required' };
+    }
+
+    console.log(`getSprintsForFixVersions: fetching sprints for ${fixVersionIds.length} fix versions`);
+    const startTime = Date.now();
+
+    // Step 1: Query issues with these fix versions to get their project keys
+    const jql = `fixVersion in (${fixVersionIds.join(',')})`;
+    
+    const response = await api.asUser().requestJira(
+      route`/rest/api/3/search/jql`,
+      {
+        method: 'POST',
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          jql,
+          fields: ['project', 'sprint'],
+          maxResults: 100
+        })
+      }
+    );
+
+    interface SearchResponse {
+      issues: Array<{
+        fields: {
+          project: { key: string };
+          sprint?: { id: number; name: string; state: string } | Array<{ id: number; name: string; state: string }> | null;
+        };
+      }>;
+      total: number;
+    }
+
+    const data = await handleJiraResponse<SearchResponse>(response);
+    
+    // Extract unique project keys from the issues
+    const projectKeysSet = new Set<string>();
+    for (const issue of data.issues) {
+      projectKeysSet.add(issue.fields.project.key);
+    }
+    const projectKeys = Array.from(projectKeysSet);
+
+    if (projectKeys.length === 0) {
+      return { success: true, data: [] };
+    }
+
+    // Step 2: Now use the same logic as getSprintsForProjects to get sprints for these projects
+    // Get all boards for all projects in parallel
+    const boardPromises = projectKeys.map(async (projectKey) => {
+      let boards: JiraBoard[];
+      const cachedBoards = cache.boards.get(projectKey);
+      if (cachedBoards && isCacheValid(cachedBoards.timestamp)) {
+        boards = cachedBoards.data;
+      } else {
+        const boardResult = await fetchBoardsForProject(projectKey);
+        boards = boardResult.boards;
+        cache.boards.set(projectKey, { data: boards, timestamp: Date.now() });
+      }
+      return { projectKey, boards };
+    });
+
+    const projectBoardResults = await Promise.all(boardPromises);
+
+    // Collect unique boards
+    const boardToProjects = new Map<number, { board: JiraBoard; projectKeys: Set<string> }>();
+    for (const { projectKey, boards } of projectBoardResults) {
+      for (const board of boards) {
+        if (!boardToProjects.has(board.id)) {
+          boardToProjects.set(board.id, { board, projectKeys: new Set() });
+        }
+        boardToProjects.get(board.id)!.projectKeys.add(projectKey);
+      }
+    }
+
+    const uniqueBoards = Array.from(boardToProjects.values());
+    
+    if (uniqueBoards.length === 0) {
+      return { success: true, data: [] };
+    }
+
+    // Step 3: Fetch sprints from all unique boards in parallel
+    const sprintPromises = uniqueBoards.map(async ({ board, projectKeys: boardProjectKeys }) => {
+      try {
+        const cachedSprints = cache.sprints.get(board.id);
+        if (cachedSprints && isCacheValid(cachedSprints.timestamp)) {
+          return { board, sprints: cachedSprints.data, projectKeys: boardProjectKeys };
+        }
+
+        const sprints = await fetchAllSprints(board.id);
+        cache.sprints.set(board.id, { data: sprints, timestamp: Date.now() });
+        return { board, sprints, projectKeys: boardProjectKeys };
+      } catch (err) {
+        console.warn(`Failed to fetch sprints for board ${board.id}: ${err}`);
+        return { board, sprints: [], projectKeys: boardProjectKeys };
+      }
+    });
+
+    const boardSprintResults = await Promise.all(sprintPromises);
+
+    // Step 4: Merge and deduplicate by sprintId
+    const sprintMap = new Map<number, MultiProjectSprintOption>();
+    const sprintNameCounts = new Map<string, number>();
+
+    for (const { board, sprints, projectKeys: boardProjectKeys } of boardSprintResults) {
+      const activeFuture = sprints.filter(s => s.state === 'active' || s.state === 'future');
+      const closed = sprints.filter(s => s.state === 'closed').slice(0, 10);
+      const filteredSprints = [...activeFuture, ...closed];
+
+      for (const sprint of filteredSprints) {
+        if (!sprintMap.has(sprint.id)) {
+          sprintMap.set(sprint.id, {
+            sprintId: sprint.id,
+            sprintName: sprint.name,
+            label: sprint.name,
+            state: sprint.state,
+            startDate: sprint.startDate,
+            endDate: sprint.endDate,
+            boardName: board.name,
+            projectKeysMatched: Array.from(boardProjectKeys)
+          });
+          
+          sprintNameCounts.set(sprint.name, (sprintNameCounts.get(sprint.name) || 0) + 1);
+        } else {
+          const existing = sprintMap.get(sprint.id)!;
+          for (const pk of Array.from(boardProjectKeys)) {
+            if (!existing.projectKeysMatched.includes(pk)) {
+              existing.projectKeysMatched.push(pk);
+            }
+          }
+        }
+      }
+    }
+
+    // Update labels for duplicate sprint names
+    const sprintOptions = Array.from(sprintMap.values());
+    for (const option of sprintOptions) {
+      if ((sprintNameCounts.get(option.sprintName) || 0) > 1) {
+        option.label = `${option.sprintName} (${option.boardName})`;
+      }
+    }
+
+    // Sort: active first, then future, then closed
+    sprintOptions.sort((a, b) => {
+      const stateA = STATE_PRIORITY[a.state] ?? 3;
+      const stateB = STATE_PRIORITY[b.state] ?? 3;
+      
+      if (stateA !== stateB) {
+        return stateA - stateB;
+      }
+      
+      const dateA = a.startDate ? new Date(a.startDate).getTime() : 0;
+      const dateB = b.startDate ? new Date(b.startDate).getTime() : 0;
+      return dateB - dateA;
+    });
+
+    const elapsed = Date.now() - startTime;
+    console.log(`getSprintsForFixVersions: found ${sprintOptions.length} sprints from ${projectKeys.length} projects in ${elapsed}ms`);
+
+    return { success: true, data: sprintOptions };
+  } catch (error) {
+    console.error('getSprintsForFixVersions error:', error);
+    return { success: false, error: error instanceof Error ? error.message : 'Unknown error fetching sprints for fix versions' };
+  }
+});
+
+// ============================================================================
 // 4. getSprintGraph - Build dependency graph for selected sprints
 // ============================================================================
 
@@ -672,7 +1076,8 @@ interface SearchResponse {
   maxResults: number;
 }
 
-const GRAPH_FIELDS = 'summary,issuetype,status,assignee,duedate,project,sprint,parent,issuelinks,priority,labels,components,reporter,description,customfield_10016';
+// Use *navigable to get all user-visible fields including custom fields
+const GRAPH_FIELDS = '*navigable';
 
 // Issue cache to avoid re-fetching same issues across multiple sprints
 const issueCache = new Map<string, { issue: JiraIssueWithSprint; timestamp: number }>();
@@ -758,27 +1163,37 @@ async function fetchExternalIssues(keys: string[]): Promise<JiraIssueWithSprint[
     const batchKeys = keysToFetch.slice(i, i + batchSize);
     const jql = `key in (${batchKeys.join(',')})`;
     
-    let startAt = 0;
+    let nextPageToken: string | undefined = undefined;
     const maxResults = 100;
     let hasMore = true;
 
     while (hasMore) {
-      const queryParams = new URLSearchParams({
+      // Use the new /rest/api/3/search/jql POST endpoint (old /search is deprecated)
+      const requestBody: any = {
         jql: jql,
-        startAt: String(startAt),
-        maxResults: String(maxResults),
-        fields: GRAPH_FIELDS
-      });
+        maxResults: maxResults,
+        fields: GRAPH_FIELDS.split(',')
+      };
+      if (nextPageToken) {
+        requestBody.nextPageToken = nextPageToken;
+      }
       
       const response = await api.asUser().requestJira(
-        route`/rest/api/3/search?${queryParams}`,
-        { headers: { 'Accept': 'application/json' } }
+        route`/rest/api/3/search/jql`,
+        { 
+          method: 'POST',
+          headers: { 
+            'Accept': 'application/json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(requestBody)
+        }
       );
-      const data = await handleJiraResponse<SearchResponse>(response);
+      const data = await handleJiraResponse<any>(response);
 
       allIssues.push(...data.issues);
-      startAt += data.issues.length;
-      hasMore = startAt < data.total;
+      nextPageToken = data.nextPageToken;
+      hasMore = !data.isLast && !!nextPageToken;
     }
   }
 
@@ -804,9 +1219,60 @@ function isBlockingLink(linkTypeName: string, inwardDesc: string, outwardDesc: s
 }
 
 /**
+ * Extract displayable value from a Jira field
+ */
+function extractFieldValue(value: any): string | number | string[] | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  
+  // Array of objects (like components, versions, etc.)
+  if (Array.isArray(value)) {
+    if (value.length === 0) return undefined;
+    // Check if array contains objects with name/displayName/value
+    if (typeof value[0] === 'object') {
+      const names = value.map((item: any) => 
+        item.displayName || item.name || item.value || String(item)
+      ).filter(Boolean);
+      return names.length > 0 ? names : undefined;
+    }
+    // Array of primitives
+    return value;
+  }
+  
+  // Object with displayName, name, or value
+  if (typeof value === 'object') {
+    // Handle ADF (Atlassian Document Format) for rich text
+    if (value.type === 'doc' && value.content) {
+      const textParts: string[] = [];
+      const extractText = (node: any) => {
+        if (node.type === 'text' && node.text) {
+          textParts.push(node.text);
+        }
+        if (node.content && Array.isArray(node.content)) {
+          node.content.forEach(extractText);
+        }
+      };
+      extractText(value);
+      const text = textParts.join(' ').slice(0, 200);
+      return text || undefined;
+    }
+    // User objects, status, priority, etc.
+    return value.displayName || value.name || value.value || undefined;
+  }
+  
+  // Primitive values (string, number)
+  if (typeof value === 'string' || typeof value === 'number') {
+    return value;
+  }
+  
+  return undefined;
+}
+
+/**
  * Convert issue to Node
  */
-function issueToNode(issue: JiraIssueWithSprint, sprintIds: number[], isExternal: boolean): Node {
+function issueToNode(issue: JiraIssueWithSprint, sprintIds: number[], isExternal: boolean, fieldNamesMap?: Map<string, string>): Node {
   // Determine which sprints this issue belongs to
   const issueSprintIds: number[] = [];
   if (issue.fields.sprint) {
@@ -823,32 +1289,36 @@ function issueToNode(issue: JiraIssueWithSprint, sprintIds: number[], isExternal
     }
   }
 
-  // Extract description snippet (first 150 chars, strip ADF formatting)
-  let descriptionSnippet: string | undefined;
-  if (issue.fields.description) {
-    // Handle ADF (Atlassian Document Format) - extract text content
-    if (typeof issue.fields.description === 'object' && issue.fields.description.content) {
-      const textParts: string[] = [];
-      const extractText = (node: any) => {
-        if (node.type === 'text' && node.text) {
-          textParts.push(node.text);
-        }
-        if (node.content && Array.isArray(node.content)) {
-          node.content.forEach(extractText);
-        }
-      };
-      extractText(issue.fields.description);
-      descriptionSnippet = textParts.join(' ').slice(0, 150);
-    } else if (typeof issue.fields.description === 'string') {
-      descriptionSnippet = issue.fields.description.slice(0, 150);
-    }
-    if (descriptionSnippet && descriptionSnippet.length === 150) {
-      descriptionSnippet += '...';
-    }
-  }
-
   // Extract story points (customfield_10016 is common, but varies by instance)
   const storyPoints = issue.fields.customfield_10016 as number | undefined;
+
+  // Build custom fields map for tooltip display
+  // Skip system fields that are already handled separately
+  const skipFields = new Set([
+    'summary', 'issuetype', 'status', 'assignee', 'duedate', 'project', 
+    'sprint', 'parent', 'issuelinks', 'priority', 'labels', 'components', 
+    'reporter', 'description', 'created', 'updated',
+    'creator', 'statuscategorychangedate', 'workratio', 'lastViewed',
+    'aggregatetimeoriginalestimate', 'aggregatetimeestimate', 'aggregateprogress',
+    'progress', 'votes', 'watches', 'thumbnail', 'subtasks', 'attachment',
+    'comment', 'worklog', 'environment', 'resolution', 'resolutiondate',
+    'aggregatetimespent', 'timespent', 'timeoriginalestimate', 'timeestimate'
+  ]);
+
+  const customFields: { [fieldName: string]: string | number | string[] } = {};
+  
+  for (const [fieldId, fieldValue] of Object.entries(issue.fields)) {
+    // Skip already-handled fields
+    if (skipFields.has(fieldId)) continue;
+    
+    // Get human-readable field name from the map, or use field ID
+    const fieldName = fieldNamesMap?.get(fieldId) || fieldId;
+    
+    const extractedValue = extractFieldValue(fieldValue);
+    if (extractedValue !== undefined) {
+      customFields[fieldName] = extractedValue;
+    }
+  }
 
   return {
     key: issue.key,
@@ -870,7 +1340,7 @@ function issueToNode(issue: JiraIssueWithSprint, sprintIds: number[], isExternal
     components: issue.fields.components?.map((c: any) => c.name) || [],
     reporterDisplayName: issue.fields.reporter?.displayName,
     storyPoints,
-    descriptionSnippet
+    customFields
   };
 }
 
@@ -937,16 +1407,60 @@ function calculateRiskFlags(nodesMap: Map<string, Node>, edges: Edge[]): void {
   }
 }
 
+/**
+ * Fetch field metadata to get human-readable field names
+ */
+async function fetchFieldNames(): Promise<Map<string, string>> {
+  const fieldNamesMap = new Map<string, string>();
+  
+  try {
+    const response = await api.asApp().requestJira(route`/rest/api/3/field`, {
+      method: 'GET',
+      headers: { 'Accept': 'application/json' }
+    });
+
+    if (response.ok) {
+      const fields = await response.json() as Array<{ id: string; name: string }>;
+      for (const field of fields) {
+        fieldNamesMap.set(field.id, field.name);
+      }
+      console.log(`Fetched ${fieldNamesMap.size} field names`);
+    } else {
+      console.warn(`Failed to fetch field names: ${response.status}`);
+    }
+  } catch (error) {
+    console.warn('Error fetching field names:', error);
+  }
+  
+  return fieldNamesMap;
+}
+
+// Additional filter type for getSprintGraph
+interface AdditionalFilter {
+  fieldId: string;
+  operator: string;  // '=', '!=', '~', '!~', 'in', 'not in', 'is', 'is not'
+  value: string;
+}
+
 resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?: GraphResponse; error?: string }> => {
   try {
-    const { sprintIds } = req.payload as { sprintIds: number[] };
+    const { sprintIds, additionalFilters } = req.payload as { 
+      sprintIds: number[]; 
+      additionalFilters?: AdditionalFilter[];
+    };
 
     if (!sprintIds || sprintIds.length === 0) {
       return { success: false, error: 'sprintIds array is required' };
     }
 
     console.log(`Building graph for ${sprintIds.length} sprints: ${sprintIds.join(', ')}`);
+    if (additionalFilters && additionalFilters.length > 0) {
+      console.log(`With ${additionalFilters.length} additional filters:`, additionalFilters);
+    }
     const startTime = Date.now();
+    
+    // Fetch field names mapping for custom field display
+    const fieldNamesMap = await fetchFieldNames();
 
     // Step 1: Fetch issues from all selected sprints IN PARALLEL
     const sprintIssuePromises = sprintIds.map(sprintId => fetchSprintIssues(sprintId));
@@ -957,9 +1471,125 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
 
     console.log(`Fetched ${allSprintIssues.length} issues from ${sprintIds.length} sprints in ${Date.now() - startTime}ms`);
 
+    // Apply additional filters in memory with smart parent preservation
+    let filteredSprintIssues = allSprintIssues;
+    if (additionalFilters && additionalFilters.length > 0) {
+      console.log('Applying additional filters to', allSprintIssues.length, 'issues');
+      
+      // Helper function to check if an issue matches all filters
+      const issueMatchesFilters = (issue: JiraIssueWithSprint): boolean => {
+        return additionalFilters.every(filter => {
+          const { fieldId, operator, value } = filter;
+          const fieldValue = issue.fields[fieldId as keyof typeof issue.fields];
+          
+          // Handle different field types and operators
+          const normalizedValue = value.toLowerCase();
+          
+          // Get actual value(s) to compare
+          let actualValues: string[] = [];
+          
+          if (Array.isArray(fieldValue)) {
+            // Array fields (labels, components, etc.)
+            actualValues = fieldValue.map((v: any) => {
+              if (typeof v === 'string') return v.toLowerCase();
+              if (v && typeof v === 'object' && v.name) return v.name.toLowerCase();
+              if (v && typeof v === 'object' && v.value) return v.value.toLowerCase();
+              return String(v).toLowerCase();
+            });
+          } else if (fieldValue && typeof fieldValue === 'object') {
+            // Object fields (priority, resolution, user, etc.)
+            const objValue = fieldValue as any;
+            if (objValue.name) actualValues = [objValue.name.toLowerCase()];
+            else if (objValue.displayName) actualValues = [objValue.displayName.toLowerCase()];
+            else if (objValue.value) actualValues = [objValue.value.toLowerCase()];
+          } else if (fieldValue != null) {
+            actualValues = [String(fieldValue).toLowerCase()];
+          }
+          
+          // Apply operator
+          let matches = false;
+          switch (operator) {
+            case '=':
+              matches = actualValues.some(v => v === normalizedValue);
+              break;
+            case '!=':
+              matches = !actualValues.some(v => v === normalizedValue);
+              break;
+            case '~':  // contains
+              matches = actualValues.some(v => v.includes(normalizedValue));
+              break;
+            case '!~':  // does not contain
+              matches = !actualValues.some(v => v.includes(normalizedValue));
+              break;
+            case 'in':
+              const inValues = normalizedValue.split(',').map(v => v.trim());
+              matches = actualValues.some(v => inValues.includes(v));
+              break;
+            case 'not in':
+              const notInValues = normalizedValue.split(',').map(v => v.trim());
+              matches = !actualValues.some(v => notInValues.includes(v));
+              break;
+            case 'is':
+              if (normalizedValue === 'empty' || normalizedValue === 'null') {
+                matches = actualValues.length === 0;
+              } else {
+                matches = actualValues.some(v => v === normalizedValue);
+              }
+              break;
+            case 'is not':
+              if (normalizedValue === 'empty' || normalizedValue === 'null') {
+                matches = actualValues.length > 0;
+              } else {
+                matches = !actualValues.some(v => v === normalizedValue);
+              }
+              break;
+            default:
+              matches = true;
+          }
+          return matches;
+        });
+      };
+      
+      // Step 1: Find all issues that directly match the filters
+      const directlyMatchingKeys = new Set<string>();
+      for (const issue of allSprintIssues) {
+        if (issueMatchesFilters(issue)) {
+          directlyMatchingKeys.add(issue.key);
+        }
+      }
+      console.log(`Issues directly matching filters: ${directlyMatchingKeys.size}`);
+      
+      // Step 2: Collect parent keys that should be preserved (have matching children)
+      const parentsToPreserve = new Set<string>();
+      for (const issue of allSprintIssues) {
+        if (directlyMatchingKeys.has(issue.key) && issue.fields.parent) {
+          // This matching issue has a parent - preserve the parent
+          parentsToPreserve.add(issue.fields.parent.key);
+        }
+      }
+      console.log(`Parents to preserve (have matching children): ${parentsToPreserve.size}`, Array.from(parentsToPreserve));
+      
+      // Step 3: Filter issues - keep if directly matches OR is a preserved parent
+      filteredSprintIssues = allSprintIssues.filter(issue => {
+        const directMatch = directlyMatchingKeys.has(issue.key);
+        const preservedParent = parentsToPreserve.has(issue.key);
+        const keep = directMatch || preservedParent;
+        
+        if (!keep) {
+          console.log(`Issue ${issue.key} FILTERED OUT (no direct match and not a preserved parent)`);
+        } else if (preservedParent && !directMatch) {
+          console.log(`Issue ${issue.key} PRESERVED (parent of matching child)`);
+        }
+        
+        return keep;
+      });
+      
+      console.log(`After applying filters: ${filteredSprintIssues.length} issues (filtered out ${allSprintIssues.length - filteredSprintIssues.length})`);
+    }
+
     // Deduplicate issues by key (same issue can be in multiple sprints)
     const issuesByKey = new Map<string, JiraIssueWithSprint>();
-    for (const issue of allSprintIssues) {
+    for (const issue of filteredSprintIssues) {
       if (!issuesByKey.has(issue.key)) {
         issuesByKey.set(issue.key, issue);
       }
@@ -981,7 +1611,7 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
     const issuesList = Array.from(issuesByKey.values());
     for (const issue of issuesList) {
       // Create node for this sprint issue
-      const node = issueToNode(issue, sprintIds, false);
+      const node = issueToNode(issue, sprintIds, false, fieldNamesMap);
       nodesMap.set(issue.key, node);
       
       // Collect epic info and parent-child relationship
@@ -1060,21 +1690,9 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
 
         // Track external issues to fetch
         if (!sprintIssueKeys.has(linkedKey) && !nodesMap.has(linkedKey)) {
-          // Create a placeholder node with partial data from the link
-          if (linkedIssuePartial?.fields) {
-            nodesMap.set(linkedKey, {
-              key: linkedKey,
-              summary: linkedIssuePartial.fields.summary,
-              issueType: linkedIssuePartial.fields.issuetype?.name,
-              statusName: linkedIssuePartial.fields.status?.name || 'Unknown',
-              statusCategory: linkedIssuePartial.fields.status?.statusCategory?.key,
-              sprintIds: [],
-              isExternal: true
-            });
-          } else {
-            // No partial data available, need to fetch
-            externalKeysToFetch.add(linkedKey);
-          }
+          // Always fetch full data for external issues to get all fields (reporter, priority, etc.)
+          // The partial data from issuelinks only has summary, status, issuetype
+          externalKeysToFetch.add(linkedKey);
         }
       }
     }
@@ -1085,7 +1703,8 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
       const externalIssues = await fetchExternalIssues(Array.from(externalKeysToFetch));
       
       for (const issue of externalIssues) {
-        const node = issueToNode(issue, [], true);
+        const node = issueToNode(issue, [], true, fieldNamesMap);
+        console.log(`External issue ${issue.key}: reporter=${issue.fields.reporter?.displayName}, priority=${issue.fields.priority?.name}, assignee=${issue.fields.assignee?.displayName}`);
         nodesMap.set(issue.key, node);
         
         // Also collect epic info from external issues
@@ -1391,6 +2010,370 @@ function findCyclePaths(cycleNodes: string[], adjacency: Map<string, string[]>):
   
   return uniqueCycles;
 }
+
+// ============================================================================
+// "More Filters" Feature - Get available Jira fields
+// ============================================================================
+interface JiraField {
+  id: string;
+  name: string;
+  custom: boolean;
+  orderable: boolean;
+  navigable: boolean;
+  searchable: boolean;
+  clauseNames: string[];
+  schema?: {
+    type: string;
+    system?: string;
+    custom?: string;
+    customId?: number;
+    items?: string;
+  };
+}
+
+// Map Jira field schema to our simplified type
+function mapFieldType(field: JiraField): AvailableField['type'] {
+  const schema = field.schema;
+  if (!schema) return 'text';
+  
+  const type = schema.type;
+  const customType = schema.custom || '';
+  
+  // User types
+  if (type === 'user' || customType.includes('user')) return 'user';
+  
+  // Date types
+  if (type === 'date' || type === 'datetime') return 'date';
+  
+  // Number types
+  if (type === 'number') return 'number';
+  
+  // Array types (multi-select)
+  if (type === 'array') {
+    const items = schema.items;
+    if (items === 'string' || items === 'option') return 'multi-select';
+    if (items === 'user') return 'user';
+    return 'multi-select';
+  }
+  
+  // Option types (single select)
+  if (type === 'option' || customType.includes('select')) return 'select';
+  
+  // Priority, status, etc.
+  if (type === 'priority' || type === 'status' || type === 'issuetype' || type === 'resolution') return 'select';
+  
+  return 'text';
+}
+
+// Fields that are useful for filtering
+const USEFUL_FILTER_FIELDS = new Set([
+  'labels', 'components', 'priority', 'resolution', 'reporter', 
+  'creator', 'fixVersions', 'versions', 'environment', 'assignee'
+]);
+
+// Fields to exclude from "More Filters" (already handled elsewhere or not useful)
+const EXCLUDED_FIELDS = new Set([
+  'summary', 'description', 'comment', 'attachment', 'issuelinks',
+  'subtasks', 'worklog', 'timetracking', 'aggregatetimeoriginalestimate',
+  'aggregatetimeestimate', 'aggregateprogress', 'progress', 'votes', 'watches',
+  'thumbnail', 'project', 'issuetype', 'status', 'sprint', 'parent',
+  'duedate', 'created', 'updated', 'resolutiondate', 'statuscategorychangedate',
+  'lastViewed', 'workratio', 'timespent', 'timeoriginalestimate', 'timeestimate',
+  'aggregatetimespent', 'issuekey', 'key'
+]);
+
+resolver.define('getAvailableFields', async (): Promise<{ success: boolean; data?: AvailableField[]; error?: string }> => {
+  try {
+    const response = await api.asUser().requestJira(
+      route`/rest/api/3/field`,
+      { headers: { 'Accept': 'application/json' } }
+    );
+    
+    const fields = await handleJiraResponse<JiraField[]>(response);
+    
+    // Filter and map to AvailableField
+    const availableFields: AvailableField[] = [];
+    
+    for (const field of fields) {
+      // Skip excluded fields
+      if (EXCLUDED_FIELDS.has(field.id)) continue;
+      
+      // Include if searchable and (useful field or custom field)
+      if (field.searchable && (USEFUL_FILTER_FIELDS.has(field.id) || field.custom)) {
+        availableFields.push({
+          id: field.id,
+          name: field.name,
+          type: mapFieldType(field),
+          searchable: field.searchable
+        });
+      }
+    }
+    
+    // Sort: system fields first (alphabetically), then custom fields (alphabetically)
+    availableFields.sort((a, b) => {
+      const aIsCustom = a.id.startsWith('customfield_');
+      const bIsCustom = b.id.startsWith('customfield_');
+      if (aIsCustom !== bIsCustom) return aIsCustom ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
+    
+    console.log(`getAvailableFields: returning ${availableFields.length} fields`);
+    return { success: true, data: availableFields };
+  } catch (err: any) {
+    console.error('getAvailableFields error:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+// ============================================================================
+// Get field values (for select/multi-select fields)
+// ============================================================================
+resolver.define('getFieldValues', async (req): Promise<{ success: boolean; data?: string[]; error?: string }> => {
+  try {
+    const { fieldId, projectKeys } = req.payload as { fieldId: string; projectKeys?: string[] };
+    
+    if (!fieldId) {
+      return { success: false, error: 'fieldId is required' };
+    }
+    
+    let values: string[] = [];
+    
+    // Handle specific field types
+    if (fieldId === 'labels') {
+      // Fetch all labels
+      const response = await api.asUser().requestJira(
+        route`/rest/api/3/label`,
+        { headers: { 'Accept': 'application/json' } }
+      );
+      const data = await handleJiraResponse<{ values: string[]; total: number }>(response);
+      values = data.values || [];
+    } else if (fieldId === 'assignee' || fieldId === 'reporter' || fieldId === 'creator') {
+      // Fetch assignable users - return empty to let user type (user picker is complex)
+      // Users will type the display name and we'll match against it
+      // We can try to get some users, but the API requires a project context
+      if (projectKeys && projectKeys.length > 0) {
+        try {
+          const allUsers = new Set<string>();
+          for (const projectKey of projectKeys) {
+            const response = await api.asUser().requestJira(
+              route`/rest/api/3/user/assignable/search?project=${projectKey}&maxResults=100`,
+              { headers: { 'Accept': 'application/json' } }
+            );
+            const users = await handleJiraResponse<Array<{ displayName: string }>>(response);
+            users.forEach(u => allUsers.add(u.displayName));
+          }
+          values = Array.from(allUsers).sort();
+        } catch (e) {
+          console.log(`Could not fetch users for ${fieldId}, will use text input`);
+        }
+      }
+    } else if (fieldId === 'priority') {
+      // Fetch priorities
+      const response = await api.asUser().requestJira(
+        route`/rest/api/3/priority`,
+        { headers: { 'Accept': 'application/json' } }
+      );
+      const priorities = await handleJiraResponse<Array<{ name: string }>>(response);
+      values = priorities.map(p => p.name);
+    } else if (fieldId === 'resolution') {
+      // Fetch resolutions
+      const response = await api.asUser().requestJira(
+        route`/rest/api/3/resolution`,
+        { headers: { 'Accept': 'application/json' } }
+      );
+      const resolutions = await handleJiraResponse<Array<{ name: string }>>(response);
+      values = resolutions.map(r => r.name);
+    } else if (fieldId === 'components' && projectKeys && projectKeys.length > 0) {
+      // Fetch components for projects
+      const allComponents = new Set<string>();
+      for (const projectKey of projectKeys) {
+        try {
+          const response = await api.asUser().requestJira(
+            route`/rest/api/3/project/${projectKey}/components`,
+            { headers: { 'Accept': 'application/json' } }
+          );
+          const components = await handleJiraResponse<Array<{ name: string }>>(response);
+          components.forEach(c => allComponents.add(c.name));
+        } catch (e) {
+          // Ignore project-specific errors
+        }
+      }
+      values = Array.from(allComponents).sort();
+    } else if (fieldId === 'fixVersions' && projectKeys && projectKeys.length > 0) {
+      // Fetch fix versions for projects
+      const allVersions = new Set<string>();
+      for (const projectKey of projectKeys) {
+        try {
+          const response = await api.asUser().requestJira(
+            route`/rest/api/3/project/${projectKey}/versions`,
+            { headers: { 'Accept': 'application/json' } }
+          );
+          const versions = await handleJiraResponse<Array<{ name: string }>>(response);
+          versions.forEach(v => allVersions.add(v.name));
+        } catch (e) {
+          // Ignore project-specific errors
+        }
+      }
+      values = Array.from(allVersions).sort();
+    } else if (fieldId.startsWith('customfield_')) {
+      // For custom fields, try to get options from the field configuration
+      // This is a best-effort approach - not all custom fields have options
+      try {
+        const response = await api.asUser().requestJira(
+          route`/rest/api/3/field/${fieldId}/context`,
+          { headers: { 'Accept': 'application/json' } }
+        );
+        const contextData = await handleJiraResponse<{ values: Array<{ id: string }> }>(response);
+        
+        if (contextData.values && contextData.values.length > 0) {
+          const contextId = contextData.values[0].id;
+          const optionsResponse = await api.asUser().requestJira(
+            route`/rest/api/3/field/${fieldId}/context/${contextId}/option`,
+            { headers: { 'Accept': 'application/json' } }
+          );
+          const optionsData = await handleJiraResponse<{ values: Array<{ value: string }> }>(optionsResponse);
+          values = (optionsData.values || []).map(o => o.value);
+        }
+      } catch (e) {
+        // Custom field options not available - return empty (user will type value)
+        console.log(`Could not fetch options for ${fieldId}, will use text input`);
+      }
+    }
+    
+    console.log(`getFieldValues for ${fieldId}: returning ${values.length} values`);
+    return { success: true, data: values };
+  } catch (err: any) {
+    console.error('getFieldValues error:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+// ============================================================================
+// Save/Load User Configuration (using Forge Storage)
+// ============================================================================
+resolver.define('saveUserConfig', async (req): Promise<{ success: boolean; error?: string }> => {
+  try {
+    const { config, configName, setAsDefault } = req.payload as { 
+      config: SavedConfig; 
+      configName?: string;
+      setAsDefault?: boolean;
+    };
+    
+    if (!config) {
+      return { success: false, error: 'config is required' };
+    }
+    
+    // Use a default key if no name provided, or use the configName as key
+    const name = configName || 'default';
+    const storageKey = `sprintflow-config-${name}`;
+    
+    config.savedAt = new Date().toISOString();
+    
+    await storage.set(storageKey, config);
+    
+    // Also update the list of saved config names
+    const configListKey = 'sprintflow-config-list';
+    let configList: string[] = [];
+    try {
+      configList = (await storage.get(configListKey)) || [];
+    } catch (e) {
+      configList = [];
+    }
+    
+    if (!configList.includes(name)) {
+      configList.push(name);
+      await storage.set(configListKey, configList);
+    }
+    
+    // Handle setting as default
+    if (setAsDefault) {
+      await storage.set('sprintflow-default-config-name', name);
+      console.log(`saveUserConfig: set "${name}" as default config`);
+    }
+    
+    console.log(`saveUserConfig: saved config "${name}"`);
+    return { success: true };
+  } catch (err: any) {
+    console.error('saveUserConfig error:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+resolver.define('loadUserConfig', async (req): Promise<{ success: boolean; data?: SavedConfig; error?: string }> => {
+  try {
+    const { configName } = req.payload as { configName?: string };
+    
+    const storageKey = configName ? `sprintflow-config-${configName}` : 'sprintflow-config-default';
+    
+    const config = await storage.get(storageKey) as SavedConfig | undefined;
+    
+    if (!config) {
+      return { success: true, data: undefined }; // No saved config is not an error
+    }
+    
+    console.log(`loadUserConfig: loaded config "${configName || 'default'}"`);
+    return { success: true, data: config };
+  } catch (err: any) {
+    console.error('loadUserConfig error:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+resolver.define('getDefaultConfigName', async (): Promise<{ success: boolean; data?: string; error?: string }> => {
+  try {
+    const defaultName = await storage.get('sprintflow-default-config-name') as string | undefined;
+    console.log(`getDefaultConfigName: "${defaultName || 'none'}"`);
+    return { success: true, data: defaultName };
+  } catch (err: any) {
+    console.error('getDefaultConfigName error:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+resolver.define('listSavedConfigs', async (): Promise<{ success: boolean; data?: { configs: string[]; defaultConfig?: string }; error?: string }> => {
+  try {
+    const configListKey = 'sprintflow-config-list';
+    const configList: string[] = (await storage.get(configListKey)) || [];
+    const defaultConfig = await storage.get('sprintflow-default-config-name') as string | undefined;
+    
+    console.log(`listSavedConfigs: found ${configList.length} configs, default: ${defaultConfig || 'none'}`);
+    return { success: true, data: { configs: configList, defaultConfig } };
+  } catch (err: any) {
+    console.error('listSavedConfigs error:', err);
+    return { success: false, error: err.message };
+  }
+});
+
+resolver.define('deleteUserConfig', async (req): Promise<{ success: boolean; error?: string }> => {
+  try {
+    const { configName } = req.payload as { configName: string };
+    
+    if (!configName) {
+      return { success: false, error: 'configName is required' };
+    }
+    
+    const storageKey = `sprintflow-config-${configName}`;
+    await storage.delete(storageKey);
+    
+    // Update the list
+    const configListKey = 'sprintflow-config-list';
+    let configList: string[] = [];
+    try {
+      configList = (await storage.get(configListKey)) || [];
+    } catch (e) {
+      configList = [];
+    }
+    
+    const updatedList = configList.filter(name => name !== configName);
+    await storage.set(configListKey, updatedList);
+    
+    console.log(`deleteUserConfig: deleted config "${configName}"`);
+    return { success: true };
+  } catch (err: any) {
+    console.error('deleteUserConfig error:', err);
+    return { success: false, error: err.message };
+  }
+});
 
 // ============================================================================
 // Legacy endpoint (keep for backwards compatibility)

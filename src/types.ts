@@ -23,7 +23,8 @@ export interface Node {
   components?: string[];
   reporterDisplayName?: string;
   storyPoints?: number;
-  descriptionSnippet?: string;
+  // Custom fields map: fieldName -> value (for tooltip display)
+  customFields?: { [fieldName: string]: string | number | string[] };
 }
 
 export interface Edge {

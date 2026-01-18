@@ -32,6 +32,8 @@ permissions:
     - read:project:jira
     - read:issue-details:jira
     - read:jql:jira
+    - storage:app
+    - manage:jira-configuration
 
 app:
   runtime:

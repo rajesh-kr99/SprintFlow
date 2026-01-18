@@ -258,6 +258,18 @@
   accent-color: #0052CC;
 }
 
+/* Select All option styling */
+.select-all-option {
+  font-weight: 600;
+  color: #0052CC;
+}
+
+.select-all-divider {
+  height: 1px;
+  background: #DFE1E6;
+  margin: 4px 0;
+}
+
 /* Hint text */
 .hint-text {
   font-size: 12px;
@@ -336,7 +348,43 @@
   padding: 8px 12px;
 }
 
-/* Compact Legend - inline in header */
+/* Compact Legend - inline single line under Select Scope */
+.compact-legend-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #F8F9FA;
+  border-radius: 6px;
+  border: 1px solid #E9ECEF;
+  font-size: 11px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.compact-legend-inline .legend-label {
+  color: #6B778C;
+  font-weight: 600;
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.compact-legend-inline .legend-divider {
+  color: #DFE1E6;
+  margin: 0 4px;
+}
+
+/* Controls Row - External Dependencies + Load Flow */
+.controls-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #E9ECEF;
+}
+
+/* Compact Legend - inline in header (legacy, keep for compatibility) */
 .compact-legend {
   flex: 1;
   display: flex;
@@ -1552,8 +1600,28 @@ a.rf-node-key:hover {
   margin-left: 8px;
 }
 
-.btn-refresh {
+.btn-reset {
   margin-left: auto;
+  padding: 4px 12px;
+  background: #FF5630;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  transition: all 0.2s ease;
+}
+
+.btn-reset:hover {
+  background: #DE350B;
+}
+
+.btn-refresh {
+  margin-left: 8px;
   padding: 4px 12px;
   background: #0052CC;
   color: white;
@@ -1599,4 +1667,379 @@ select optgroup {
 select optgroup option {
   font-weight: 400;
   padding-left: 12px;
+}
+
+/* ============================================================================
+   More Filters Dropdown Styles
+   ============================================================================ */
+.more-filters-dropdown {
+  width: 320px;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.filter-search {
+  padding: 8px;
+  border-bottom: 1px solid #DFE1E6;
+  position: sticky;
+  top: 0;
+  background: white;
+  z-index: 1;
+}
+
+.filter-search input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #DFE1E6;
+  border-radius: 4px;
+  font-size: 13px;
+}
+
+.filter-search input:focus {
+  border-color: #0052CC;
+  outline: none;
+}
+
+.filter-fields-list {
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.filter-field-option {
+  padding: 10px 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
+  border-bottom: 1px solid #F4F5F7;
+}
+
+.filter-field-option:hover {
+  background: #F4F5F7;
+}
+
+.filter-field-option .field-name {
+  font-size: 13px;
+  color: #172B4D;
+}
+
+.filter-field-option .field-type {
+  font-size: 11px;
+  color: #6B778C;
+  background: #EBECF0;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+
+.filter-value-input {
+  padding: 12px;
+}
+
+.filter-field-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  font-weight: 500;
+  color: #172B4D;
+}
+
+.back-button {
+  background: none;
+  border: none;
+  color: #0052CC;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 4px;
+}
+
+.back-button:hover {
+  text-decoration: underline;
+}
+
+.filter-operator-row {
+  margin-bottom: 10px;
+}
+
+.filter-operator-row select {
+  width: 100%;
+  padding: 8px;
+  border: 1px solid #DFE1E6;
+  border-radius: 4px;
+  font-size: 13px;
+}
+
+.filter-value-select,
+.filter-value-text {
+  display: flex;
+  gap: 8px;
+}
+
+.filter-value-select select,
+.filter-value-text input {
+  flex: 1;
+  padding: 8px;
+  border: 1px solid #DFE1E6;
+  border-radius: 4px;
+  font-size: 13px;
+}
+
+.btn-add-filter {
+  background: #0052CC;
+  color: white;
+  border: none;
+  padding: 8px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.btn-add-filter:hover {
+  background: #0747A6;
+}
+
+/* ============================================================================
+   Active Filter Chips
+   ============================================================================ */
+.active-filters-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: #E4F0FF;
+  border-radius: 6px;
+}
+
+.active-filters-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0052CC;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  background: white;
+  border: 1px solid #B3D4FF;
+  border-radius: 16px;
+  padding: 4px 8px 4px 12px;
+  font-size: 12px;
+  color: #172B4D;
+}
+
+.filter-chip-text {
+  margin-right: 6px;
+}
+
+.filter-chip-remove {
+  background: none;
+  border: none;
+  color: #6B778C;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  border-radius: 50%;
+}
+
+.filter-chip-remove:hover {
+  color: #DE350B;
+  background: #FFEBE6;
+}
+
+/* ============================================================================
+   Save/Load Configuration Styles
+   ============================================================================ */
+.btn-save-config,
+.btn-load-config {
+  background: #F4F5F7;
+  color: #172B4D;
+  border: 1px solid #DFE1E6;
+  padding: 6px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  transition: all 0.2s ease;
+}
+
+.btn-save-config:hover,
+.btn-load-config:hover {
+  background: #EBECF0;
+  border-color: #C1C7D0;
+}
+
+.config-dropdown-container {
+  position: relative;
+  display: inline-block;
+}
+
+.config-dropdown-menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  background: white;
+  border: 1px solid #DFE1E6;
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+  min-width: 180px;
+  z-index: 100;
+  margin-top: 4px;
+}
+
+.config-dropdown-empty {
+  padding: 12px;
+  color: #6B778C;
+  font-size: 13px;
+  text-align: center;
+}
+
+.config-dropdown-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  border-bottom: 1px solid #F4F5F7;
+}
+
+.config-dropdown-item:last-child {
+  border-bottom: none;
+}
+
+.config-dropdown-item .config-name {
+  flex: 1;
+  cursor: pointer;
+  color: #172B4D;
+  font-size: 13px;
+}
+
+.config-dropdown-item .config-name:hover {
+  color: #0052CC;
+}
+
+.config-delete-btn {
+  background: none;
+  border: none;
+  color: #6B778C;
+  cursor: pointer;
+  font-size: 16px;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+
+.config-delete-btn:hover {
+  color: #DE350B;
+  background: #FFEBE6;
+}
+
+/* Modal Styles */
+.modal-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.modal-content {
+  background: white;
+  border-radius: 8px;
+  padding: 24px;
+  min-width: 320px;
+  max-width: 90%;
+  box-shadow: 0 8px 32px rgba(0,0,0,0.2);
+}
+
+.modal-content h3 {
+  margin: 0 0 16px 0;
+  color: #172B4D;
+  font-size: 18px;
+}
+
+.modal-content input[type="text"] {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid #DFE1E6;
+  border-radius: 4px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+.modal-content input[type="text"]:focus {
+  border-color: #0052CC;
+  outline: none;
+}
+
+.modal-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+.modal-buttons button {
+  padding: 8px 16px;
+  border-radius: 4px;
+  font-size: 14px;
+  cursor: pointer;
+  border: 1px solid #DFE1E6;
+  background: #F4F5F7;
+  color: #172B4D;
+}
+
+.modal-buttons button:hover {
+  background: #EBECF0;
+}
+
+.modal-buttons button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.modal-buttons button.btn-primary {
+  background: #0052CC;
+  color: white;
+  border: none;
+}
+
+.modal-buttons button.btn-primary:hover:not(:disabled) {
+  background: #0747A6;
+}
+
+/* Save as default checkbox */
+.save-default-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: #172B4D;
+  cursor: pointer;
+}
+
+.save-default-checkbox input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+/* Default config indicator in dropdown */
+.config-dropdown-item.is-default {
+  background: #E4F0FF;
+}
+
+.default-badge {
+  color: #0052CC;
+  margin-right: 4px;
+  font-size: 14px;
 }
