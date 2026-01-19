@@ -42,8 +42,8 @@
 
 .form-group {
   flex: 1;
-  min-width: 210px;
-  max-width: 270px;
+  min-width: 157px;
+  max-width: 202px;
 }
 
 .form-group label {
@@ -229,6 +229,7 @@
   right: 0;
   max-height: 250px;
   overflow-y: auto;
+  overflow-x: auto;
   background: white;
   border: 1px solid #DFE1E6;
   border-radius: 4px;

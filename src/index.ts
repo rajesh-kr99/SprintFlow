@@ -276,13 +276,12 @@ interface ProjectStatusesResponse {
   }>;
 }
 
-interface StatusesByIssueType {
-  epicStatuses: string[];
-  storyStatuses: string[];
-  bugStatuses: string[];
+interface StatusesByTypeAndStatus {
+  types: string[];
+  statuses: string[];
 }
 
-resolver.define('getStatusesForProjects', async (req): Promise<{ success: boolean; data?: StatusesByIssueType; error?: string }> => {
+resolver.define('getStatusesForProjects', async (req): Promise<{ success: boolean; data?: StatusesByTypeAndStatus; error?: string }> => {
   try {
     const { projectKeys } = req.payload as { projectKeys: string[] };
 
@@ -315,36 +314,38 @@ resolver.define('getStatusesForProjects', async (req): Promise<{ success: boolea
 
     const allProjectStatuses = await Promise.all(statusPromises);
 
-    // Aggregate statuses by issue type
-    const epicStatusSet = new Set<string>();
-    const storyStatusSet = new Set<string>();
-    const bugStatusSet = new Set<string>();
+    // Aggregate types and statuses
+    const typeSet = new Set<string>();
+    const statusSet = new Set<string>();
 
     for (const projectStatuses of allProjectStatuses) {
       if (!projectStatuses) continue;
       
       for (const issueType of projectStatuses) {
         const typeName = issueType.name.toLowerCase();
-        const statuses = issueType.statuses.map(s => s.name);
         
+        // Add types: Epic, Story, Bug
         if (typeName === 'epic') {
-          statuses.forEach(s => epicStatusSet.add(s));
-        } else if (typeName === 'story' || typeName === 'task' || typeName === 'sub-task' || typeName === 'subtask') {
-          statuses.forEach(s => storyStatusSet.add(s));
+          typeSet.add('Epic');
+        } else if (typeName === 'story' || typeName === 'task') {
+          typeSet.add('Story');
         } else if (typeName === 'bug') {
-          statuses.forEach(s => bugStatusSet.add(s));
+          typeSet.add('Bug');
         }
+        
+        // Add all statuses for this issue type
+        const statuses = issueType.statuses.map(s => s.name);
+        statuses.forEach(s => statusSet.add(s));
       }
     }
 
     // Convert to sorted arrays
-    const result: StatusesByIssueType = {
-      epicStatuses: Array.from(epicStatusSet).sort(),
-      storyStatuses: Array.from(storyStatusSet).sort(),
-      bugStatuses: Array.from(bugStatusSet).sort()
+    const result: StatusesByTypeAndStatus = {
+      types: Array.from(typeSet).sort(),
+      statuses: Array.from(statusSet).sort()
     };
 
-    console.log(`getStatusesForProjects: found ${result.epicStatuses.length} epic, ${result.storyStatuses.length} story, ${result.bugStatuses.length} bug statuses`);
+    console.log(`getStatusesForProjects: found ${result.types.length} types, ${result.statuses.length} statuses`);
 
     return { success: true, data: result };
   } catch (error) {
@@ -1096,6 +1097,75 @@ function cacheIssue(issue: JiraIssueWithSprint): void {
 }
 
 /**
+ * Fetch all issues for a list of projects using JQL
+ * This is used when no sprints are selected - fetches by project directly
+ */
+async function fetchProjectIssues(projectKeys: string[]): Promise<JiraIssueWithSprint[]> {
+  if (projectKeys.length === 0) return [];
+  
+  const allIssues: JiraIssueWithSprint[] = [];
+  
+  // Build JQL: project in (KEY1, KEY2, ...) AND issueType in (Epic, Story, Bug, Task, Sub-task)
+  const projectsJql = projectKeys.map(k => `"${k}"`).join(', ');
+  const jql = `project in (${projectsJql}) AND issueType in (Epic, Story, Bug, Task, Sub-task, Subtask) ORDER BY created DESC`;
+  
+  console.log(`fetchProjectIssues: Fetching issues with JQL: ${jql}`);
+  
+  let nextPageToken: string | undefined = undefined;
+  const maxResults = 100;
+  let hasMore = true;
+  let totalFetched = 0;
+
+  while (hasMore) {
+    const requestBody: any = {
+      jql: jql,
+      maxResults: maxResults,
+      fields: GRAPH_FIELDS.split(',')
+    };
+    if (nextPageToken) {
+      requestBody.nextPageToken = nextPageToken;
+    }
+    
+    const response = await api.asUser().requestJira(
+      route`/rest/api/3/search/jql`,
+      {
+        method: 'POST',
+        headers: { 
+          'Accept': 'application/json',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(requestBody)
+      }
+    );
+    const data = await handleJiraResponse<{ issues: JiraIssueWithSprint[]; nextPageToken?: string }>(response);
+
+    // Cache each issue
+    for (const issue of data.issues) {
+      cacheIssue(issue);
+    }
+
+    allIssues.push(...data.issues);
+    totalFetched += data.issues.length;
+    
+    // Check for more pages
+    if (data.nextPageToken) {
+      nextPageToken = data.nextPageToken;
+    } else {
+      hasMore = false;
+    }
+    
+    // Safety limit to avoid infinite loops
+    if (totalFetched > 5000) {
+      console.warn('fetchProjectIssues: Hit safety limit of 5000 issues');
+      hasMore = false;
+    }
+  }
+
+  console.log(`fetchProjectIssues: Fetched ${allIssues.length} issues from ${projectKeys.length} projects`);
+  return allIssues;
+}
+
+/**
  * Fetch all issues for a single sprint using Agile endpoint
  * Caches fetched issues to avoid re-fetching across multiple sprints
  */
@@ -1444,16 +1514,33 @@ interface AdditionalFilter {
 
 resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?: GraphResponse; error?: string }> => {
   try {
-    const { sprintIds, additionalFilters } = req.payload as { 
-      sprintIds: number[]; 
+    const { sprintIds, projectKeys, types, statuses, additionalFilters } = req.payload as { 
+      sprintIds?: number[]; 
+      projectKeys?: string[];
+      types?: string[];
+      statuses?: string[];
       additionalFilters?: AdditionalFilter[];
     };
 
-    if (!sprintIds || sprintIds.length === 0) {
-      return { success: false, error: 'sprintIds array is required' };
+    // Require either sprintIds OR projectKeys
+    const hasSprintIds = sprintIds && sprintIds.length > 0;
+    const hasProjectKeys = projectKeys && projectKeys.length > 0;
+    
+    if (!hasSprintIds && !hasProjectKeys) {
+      return { success: false, error: 'Either sprintIds or projectKeys array is required' };
     }
 
-    console.log(`Building graph for ${sprintIds.length} sprints: ${sprintIds.join(', ')}`);
+    if (hasSprintIds) {
+      console.log(`Building graph for ${sprintIds!.length} sprints: ${sprintIds!.join(', ')}`);
+    } else {
+      console.log(`Building graph for ${projectKeys!.length} projects: ${projectKeys!.join(', ')}`);
+    }
+    if (types && types.length > 0) {
+      console.log(`Filtering by types: ${types.join(', ')}`);
+    }
+    if (statuses && statuses.length > 0) {
+      console.log(`Filtering by statuses: ${statuses.join(', ')}`);
+    }
     if (additionalFilters && additionalFilters.length > 0) {
       console.log(`With ${additionalFilters.length} additional filters:`, additionalFilters);
     }
@@ -1462,19 +1549,131 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
     // Fetch field names mapping for custom field display
     const fieldNamesMap = await fetchFieldNames();
 
-    // Step 1: Fetch issues from all selected sprints IN PARALLEL
-    const sprintIssuePromises = sprintIds.map(sprintId => fetchSprintIssues(sprintId));
-    const sprintIssueArrays = await Promise.all(sprintIssuePromises);
+    // Step 1: Fetch issues - either by sprints or by projects
+    let allSprintIssues: JiraIssueWithSprint[];
     
-    // Flatten all sprint issues
-    const allSprintIssues = sprintIssueArrays.flat();
+    if (hasSprintIds) {
+      // Fetch from sprints IN PARALLEL
+      const sprintIssuePromises = sprintIds!.map(sprintId => fetchSprintIssues(sprintId));
+      const sprintIssueArrays = await Promise.all(sprintIssuePromises);
+      allSprintIssues = sprintIssueArrays.flat();
+      console.log(`Fetched ${allSprintIssues.length} issues from ${sprintIds!.length} sprints in ${Date.now() - startTime}ms`);
+    } else {
+      // Fetch by project keys using JQL
+      allSprintIssues = await fetchProjectIssues(projectKeys!);
+      console.log(`Fetched ${allSprintIssues.length} issues from ${projectKeys!.length} projects in ${Date.now() - startTime}ms`);
+    }
 
-    console.log(`Fetched ${allSprintIssues.length} issues from ${sprintIds.length} sprints in ${Date.now() - startTime}ms`);
+    // Helper: Map Jira issue type to our type categories (Epic, Story, Bug)
+    const mapIssueTypeToCategory = (issueTypeName: string): string => {
+      const lowered = issueTypeName.toLowerCase();
+      if (lowered === 'epic') return 'Epic';
+      if (lowered === 'story' || lowered === 'task') return 'Story';
+      if (lowered === 'bug') return 'Bug';
+      return issueTypeName;
+    };
 
-    // Apply additional filters in memory with smart parent preservation
+    // Step 2: Apply type and status filters with smart parent preservation
     let filteredSprintIssues = allSprintIssues;
+    
+    // If types or statuses filters are specified, apply them with parent preservation
+    if ((types && types.length > 0) || (statuses && statuses.length > 0)) {
+      console.log('Applying type/status filters to', allSprintIssues.length, 'issues');
+      
+      // Helper function to check if an issue matches type and status filters
+      const issueMatchesTypeAndStatus = (issue: JiraIssueWithSprint): boolean => {
+        // Type filter
+        if (types && types.length > 0) {
+          const issueCategory = mapIssueTypeToCategory(issue.fields.issuetype.name);
+          if (!types.includes(issueCategory)) {
+            return false;
+          }
+        }
+        
+        // Status filter
+        if (statuses && statuses.length > 0) {
+          const issueStatus = issue.fields.status.name;
+          if (!statuses.includes(issueStatus)) {
+            return false;
+          }
+        }
+        
+        return true;
+      };
+      
+      // Step 1: Find all issues that directly match the type/status filters
+      const directlyMatchingKeys = new Set<string>();
+      for (const issue of allSprintIssues) {
+        if (issueMatchesTypeAndStatus(issue)) {
+          directlyMatchingKeys.add(issue.key);
+        }
+      }
+      console.log(`Issues directly matching type/status filters: ${directlyMatchingKeys.size}`);
+      
+      // Step 2: Collect parent keys that should be preserved (have matching children)
+      // IMPORTANT: Only preserve parents that match the type filter (if active)
+      const parentsToPreserve = new Set<string>();
+      for (const issue of allSprintIssues) {
+        if (directlyMatchingKeys.has(issue.key) && issue.fields.parent) {
+          const parentKey = issue.fields.parent.key;
+          const parentIssue = allSprintIssues.find(i => i.key === parentKey);
+          
+          // Only preserve parent if type filter allows it
+          if (parentIssue) {
+            if (types && types.length > 0) {
+              const parentCategory = mapIssueTypeToCategory(parentIssue.fields.issuetype.name);
+              if (types.includes(parentCategory)) {
+                parentsToPreserve.add(parentKey);
+              }
+            } else {
+              // No type filter - preserve all parents
+              parentsToPreserve.add(parentKey);
+            }
+          }
+        }
+      }
+      
+      // Step 3: Recursively add all ancestors of preserved parents (respecting type filters)
+      let currentLevelParents = Array.from(parentsToPreserve);
+      while (currentLevelParents.length > 0) {
+        const nextLevelParents = [];
+        for (const parentKey of currentLevelParents) {
+          const parentIssue = allSprintIssues.find(i => i.key === parentKey);
+          if (parentIssue && parentIssue.fields.parent) {
+            const grandParentKey = parentIssue.fields.parent.key;
+            const grandParentIssue = allSprintIssues.find(i => i.key === grandParentKey);
+            
+            if (grandParentIssue && !parentsToPreserve.has(grandParentKey)) {
+              // Only add grandparent if type filter allows it
+              if (types && types.length > 0) {
+                const grandParentCategory = mapIssueTypeToCategory(grandParentIssue.fields.issuetype.name);
+                if (types.includes(grandParentCategory)) {
+                  parentsToPreserve.add(grandParentKey);
+                  nextLevelParents.push(grandParentKey);
+                }
+              } else {
+                // No type filter - add all ancestors
+                parentsToPreserve.add(grandParentKey);
+                nextLevelParents.push(grandParentKey);
+              }
+            }
+          }
+        }
+        currentLevelParents = nextLevelParents;
+      }
+      console.log(`Parent issues to preserve: ${parentsToPreserve.size}`);
+      
+      // Step 4: Filter to include directly matching issues + parents
+      filteredSprintIssues = allSprintIssues.filter(issue =>
+        directlyMatchingKeys.has(issue.key) || parentsToPreserve.has(issue.key)
+      );
+      console.log(`After type/status filtering: ${filteredSprintIssues.length} issues (was ${allSprintIssues.length})`);
+    }
+
+    // Step 3: Apply additional filters in memory
+    let finalIssues = filteredSprintIssues;
     if (additionalFilters && additionalFilters.length > 0) {
-      console.log('Applying additional filters to', allSprintIssues.length, 'issues');
+      console.log('Applying additional filters to', filteredSprintIssues.length, 'issues');
       
       // Helper function to check if an issue matches all filters
       const issueMatchesFilters = (issue: JiraIssueWithSprint): boolean => {
@@ -1550,18 +1749,18 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
         });
       };
       
-      // Step 1: Find all issues that directly match the filters
+      // Find all issues that directly match the additional filters
       const directlyMatchingKeys = new Set<string>();
-      for (const issue of allSprintIssues) {
+      for (const issue of filteredSprintIssues) {
         if (issueMatchesFilters(issue)) {
           directlyMatchingKeys.add(issue.key);
         }
       }
-      console.log(`Issues directly matching filters: ${directlyMatchingKeys.size}`);
+      console.log(`Issues directly matching additional filters: ${directlyMatchingKeys.size}`);
       
-      // Step 2: Collect parent keys that should be preserved (have matching children)
+      // Collect parent keys that should be preserved (have matching children)
       const parentsToPreserve = new Set<string>();
-      for (const issue of allSprintIssues) {
+      for (const issue of filteredSprintIssues) {
         if (directlyMatchingKeys.has(issue.key) && issue.fields.parent) {
           // This matching issue has a parent - preserve the parent
           parentsToPreserve.add(issue.fields.parent.key);
@@ -1569,8 +1768,8 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
       }
       console.log(`Parents to preserve (have matching children): ${parentsToPreserve.size}`, Array.from(parentsToPreserve));
       
-      // Step 3: Filter issues - keep if directly matches OR is a preserved parent
-      filteredSprintIssues = allSprintIssues.filter(issue => {
+      // Filter issues - keep if directly matches OR is a preserved parent
+      finalIssues = filteredSprintIssues.filter(issue => {
         const directMatch = directlyMatchingKeys.has(issue.key);
         const preservedParent = parentsToPreserve.has(issue.key);
         const keep = directMatch || preservedParent;
@@ -1584,12 +1783,12 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
         return keep;
       });
       
-      console.log(`After applying filters: ${filteredSprintIssues.length} issues (filtered out ${allSprintIssues.length - filteredSprintIssues.length})`);
+      console.log(`After applying additional filters: ${finalIssues.length} issues (filtered out ${filteredSprintIssues.length - finalIssues.length})`);
     }
 
     // Deduplicate issues by key (same issue can be in multiple sprints)
     const issuesByKey = new Map<string, JiraIssueWithSprint>();
-    for (const issue of filteredSprintIssues) {
+    for (const issue of finalIssues) {
       if (!issuesByKey.has(issue.key)) {
         issuesByKey.set(issue.key, issue);
       }
@@ -1702,10 +1901,31 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
       console.log(`Fetching ${externalKeysToFetch.size} external issues`);
       const externalIssues = await fetchExternalIssues(Array.from(externalKeysToFetch));
       
+      const processedExternalKeys = new Set<string>(); // Track which external issues we actually process
+      
       for (const issue of externalIssues) {
+        // Filter external issues based on type AND status filters (if active)
+        if (types && types.length > 0) {
+          const issueCategory = mapIssueTypeToCategory(issue.fields.issuetype.name);
+          if (!types.includes(issueCategory)) {
+            console.log(`Skipping external issue ${issue.key} (type ${issueCategory} not in filter)`);
+            continue; // Skip this issue and don't mark as processed
+          }
+        }
+        
+        // Filter external issues based on status filter (if active)
+        if (statuses && statuses.length > 0) {
+          const issueStatus = issue.fields.status.name;
+          if (!statuses.includes(issueStatus)) {
+            console.log(`Skipping external issue ${issue.key} (status ${issueStatus} not in filter)`);
+            continue; // Skip this issue and don't mark as processed
+          }
+        }
+        
         const node = issueToNode(issue, [], true, fieldNamesMap);
         console.log(`External issue ${issue.key}: reporter=${issue.fields.reporter?.displayName}, priority=${issue.fields.priority?.name}, assignee=${issue.fields.assignee?.displayName}`);
         nodesMap.set(issue.key, node);
+        processedExternalKeys.add(issue.key); // Mark as processed
         
         // Also collect epic info from external issues
         if (issue.fields.parent) {
@@ -1721,16 +1941,22 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
       }
 
       // Handle any keys that couldn't be fetched (permission issues, deleted, etc.)
+      // BUT: Only create placeholders for keys that weren't filtered out by type
       const externalKeysList = Array.from(externalKeysToFetch);
       for (const key of externalKeysList) {
-        if (!nodesMap.has(key)) {
-          nodesMap.set(key, {
-            key,
-            statusName: 'Unknown',
-            sprintIds: [],
-            isExternal: true,
-            riskFlags: []
-          });
+        if (!nodesMap.has(key) && !processedExternalKeys.has(key)) {
+          // Only create placeholder if we didn't process it (either couldn't fetch OR filtered by type)
+          // BUT: If types are filtered, don't create a placeholder at all - just skip it
+          if (!(types && types.length > 0)) {
+            // Only create placeholders when there's NO type filter
+            nodesMap.set(key, {
+              key,
+              statusName: 'Unknown',
+              sprintIds: [],
+              isExternal: true,
+              riskFlags: []
+            });
+          }
         }
       }
     }
@@ -1812,9 +2038,58 @@ resolver.define('getSprintGraph', async (req): Promise<{ success: boolean; data?
       groups.push({ epicKey: 'NO_EPIC', issueKeys: noEpicIssues });
     }
 
+    // Filter final nodes and edges to exclude nodes that don't match type/status filters
+    let finalNodes = Array.from(nodesMap.values());
+    let finalEdges = edges;
+    
+    if ((types && types.length > 0) || (statuses && statuses.length > 0)) {
+      // Filter out nodes that don't match the type/status filters
+      const allowedNodeKeys = new Set<string>();
+      for (const node of finalNodes) {
+        if (!node.isExternal) {
+          // Always keep internal nodes (they're already filtered by backend)
+          allowedNodeKeys.add(node.key);
+        } else {
+          // For external nodes, apply type and status filters
+          let isAllowed = true;
+          
+          // Check type filter
+          if (types && types.length > 0) {
+            const issueType = node.issueType?.toLowerCase() || '';
+            let category = '';
+            if (issueType === 'epic') category = 'Epic';
+            else if (issueType === 'story' || issueType === 'task') category = 'Story';
+            else if (issueType === 'bug') category = 'Bug';
+            
+            if (!category || !types.includes(category)) {
+              isAllowed = false;
+            }
+          }
+          
+          // Check status filter
+          if (isAllowed && statuses && statuses.length > 0) {
+            const issueStatus = node.statusName?.trim();
+            if (!statuses.includes(issueStatus)) {
+              isAllowed = false;
+            }
+          }
+          
+          if (isAllowed) {
+            allowedNodeKeys.add(node.key);
+          }
+        }
+      }
+      
+      // Filter nodes
+      finalNodes = finalNodes.filter(n => allowedNodeKeys.has(n.key));
+      
+      // Filter edges to only include those with both endpoints in allowed nodes
+      finalEdges = edges.filter(e => allowedNodeKeys.has(e.from) && allowedNodeKeys.has(e.to));
+    }
+
     const graphResponse: GraphResponse = {
-      nodes: Array.from(nodesMap.values()),
-      edges,
+      nodes: finalNodes,
+      edges: finalEdges,
       epics,
       groups,
       sortedKeys: sortedNodes,

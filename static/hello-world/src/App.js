@@ -6,9 +6,105 @@ import ReactFlow, {
   MarkerType,
   useNodesState,
   useEdgesState,
+  ReactFlowProvider,
+  useReactFlow,
+  BaseEdge,
+  getSmoothStepPath,
+  getBezierPath,
+  EdgeLabelRenderer,
 } from 'reactflow';
 import 'reactflow/dist/style.css';
 import './App.css';
+
+// Custom edge component with label positioned near the source node
+function BlockingEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  style = {},
+  markerEnd,
+  label,
+  labelStyle = {},
+  labelBgStyle = {},
+  data,
+}) {
+  // Use curved path (Bezier) instead of smooth step for better separation of multiple edges
+  const [edgePath] = getBezierPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+  });
+
+  // For multiple edges from same node, vary the label position
+  // Use hash of edge ID to create consistent but varied positioning
+  const edgeIdHash = id.split('-').map(c => c.charCodeAt(0)).reduce((a, b) => a + b, 0);
+  const positionVariation = (edgeIdHash % 3); // 3 different positions (0, 1, 2)
+  
+  // Position label at different percentages along the edge (40%, 50%, 60%) based on edge index
+  const labelPercent = 0.40 + (positionVariation * 0.10);
+  const labelPositionX = sourceX + (targetX - sourceX) * labelPercent;
+  const labelPositionY = sourceY + (targetY - sourceY) * labelPercent;
+  
+  // Offset label perpendicular to the edge to avoid overlaps
+  const dx = targetX - sourceX;
+  const dy = targetY - sourceY;
+  const edgeLength = Math.sqrt(dx * dx + dy * dy);
+  
+  // Perpendicular offset direction
+  const perpX = -dy / edgeLength;
+  const perpY = dx / edgeLength;
+  
+  // Apply offset based on edge variation (spread them up and down)
+  const offsetAmount = (positionVariation - 1) * 15; // -15, 0, +15 pixels
+  const offsetLabelX = labelPositionX + perpX * offsetAmount;
+  const offsetLabelY = labelPositionY + perpY * offsetAmount;
+
+  return (
+    <>
+      <BaseEdge 
+        id={id}
+        path={edgePath} 
+        markerEnd={markerEnd} 
+        style={{
+          ...style,
+          animation: 'dashdraw 0.5s linear infinite',
+        }} 
+      />
+      {label && (
+        <EdgeLabelRenderer>
+          <div
+            style={{
+              position: 'absolute',
+              transform: `translate(-50%, -50%) translate(${offsetLabelX}px,${offsetLabelY}px)`,
+              background: labelBgStyle.fill || 'white',
+              padding: '3px 8px',
+              borderRadius: 4,
+              fontSize: labelStyle.fontSize || 11,
+              fontWeight: labelStyle.fontWeight || '600',
+              color: labelStyle.fill || '#FF5630',
+              pointerEvents: 'none',
+              whiteSpace: 'nowrap',
+              boxShadow: '0 2px 4px rgba(0,0,0,0.25)',
+              zIndex: 1000,
+              border: '1px solid #FFB3A1',
+            }}
+            className="nodrag nopan"
+            title={label}
+          >
+            {label}
+          </div>
+        </EdgeLabelRenderer>
+      )}
+    </>
+  );
+}
 
 // Type definitions (matching backend types.ts)
 /**
@@ -74,6 +170,35 @@ import './App.css';
  * @property {string[][]} [cycles]
  */
 
+// Custom edge types for ReactFlow - defined outside component to prevent re-renders
+const edgeTypes = {
+  blocking: BlockingEdge,
+};
+
+// Component to auto-fit view when nodes change significantly
+function FitViewOnChange({ nodes }) {
+  const { fitView } = useReactFlow();
+  const prevNodesRef = useRef(null);
+  
+  useEffect(() => {
+    // Serialize node positions for comparison
+    const currentPositions = nodes.map(n => `${n.id}:${n.position?.x}:${n.position?.y}`).sort().join('|');
+    
+    // Trigger fitView when positions change
+    if (prevNodesRef.current !== currentPositions) {
+      console.log('FitViewOnChange: Nodes changed, triggering fitView. Nodes count:', nodes.length);
+      // Small delay to allow layout to settle
+      const timer = setTimeout(() => {
+        fitView({ padding: 0.2, duration: 300, includeHiddenNodes: false });
+      }, 150);
+      prevNodesRef.current = currentPositions;
+      return () => clearTimeout(timer);
+    }
+  }, [nodes, fitView]);
+  
+  return null;
+}
+
 function App() {
   // ========== Selection State (Simplified - no Sprint Sets) ==========
   const [projects, setProjects] = useState([]);
@@ -85,27 +210,29 @@ function App() {
   const [selectedFixVersions, setSelectedFixVersions] = useState([]);  // string[] of fix version IDs
   const [selectedSprints, setSelectedSprints] = useState([]);    // number[] of sprint IDs
   
-  // Epic and Story status filters
-  const [selectedEpicStatuses, setSelectedEpicStatuses] = useState([]);  // string[] of status names
-  const [selectedStoryStatuses, setSelectedStoryStatuses] = useState([]);  // string[] of status names
-  const [selectedBugStatuses, setSelectedBugStatuses] = useState([]);  // string[] of status names
+  // Type and Status filters (unified)
+  const [selectedTypes, setSelectedTypes] = useState([]);  // string[] of issue type names (Epic, Story, Bug, etc.)
+  const [selectedStatuses, setSelectedStatuses] = useState([]);  // string[] of status names
   
-  // Available status options - fetched dynamically from Jira workflows
-  const [epicStatusOptions, setEpicStatusOptions] = useState([]);
-  const [storyStatusOptions, setStoryStatusOptions] = useState([]);
-  const [bugStatusOptions, setBugStatusOptions] = useState([]);
+  // Available options - fetched dynamically from Jira
+  const [typeOptions, setTypeOptions] = useState([]);  // Available issue types
+  const [statusOptions, setStatusOptions] = useState([]);  // Available statuses
   
   // UI state
   const [graphData, setGraphData] = useState(null);
   const [siteUrl, setSiteUrl] = useState('');
-  const [showExternalNodes, setShowExternalNodes] = useState(true);
+  const [showExternalNodes, setShowExternalNodes] = useState(false);
   const [isProjectPage, setIsProjectPage] = useState(false);  // true if on project page, false if global page
   const [currentProjectKey, setCurrentProjectKey] = useState(null);  // current project key for project page
+  const [flowLoaded, setFlowLoaded] = useState(false);  // Track if flow has been loaded at least once (for button text)
+  const [showOverdueIssuesOnly, setShowOverdueIssuesOnly] = useState(false);  // Filter to show only overdue issues (stories and bugs)
   
   // Dropdown open states for multi-select
   const [fixVersionsDropdownOpen, setFixVersionsDropdownOpen] = useState(false);
   const [projectsDropdownOpen, setProjectsDropdownOpen] = useState(false);
   const [sprintsDropdownOpen, setSprintsDropdownOpen] = useState(false);
+  const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
+  const [statusDropdownOpen, setStatusDropdownOpen] = useState(false);
   const [epicStatusDropdownOpen, setEpicStatusDropdownOpen] = useState(false);
   const [storyStatusDropdownOpen, setStoryStatusDropdownOpen] = useState(false);
   const [bugStatusDropdownOpen, setBugStatusDropdownOpen] = useState(false);
@@ -114,6 +241,8 @@ function App() {
   const fixVersionsDropdownRef = useRef(null);
   const projectsDropdownRef = useRef(null);
   const sprintsDropdownRef = useRef(null);
+  const typeDropdownRef = useRef(null);
+  const statusDropdownRef = useRef(null);
   const epicStatusDropdownRef = useRef(null);
   const storyStatusDropdownRef = useRef(null);
   const bugStatusDropdownRef = useRef(null);
@@ -257,34 +386,49 @@ function App() {
   // Click-outside handler to close dropdowns
   useEffect(() => {
     function handleClickOutside(event) {
-      if (fixVersionsDropdownRef.current && !fixVersionsDropdownRef.current.contains(event.target)) {
+      // Helper function to check if click is outside a dropdown
+      const isClickOutside = (ref) => {
+        if (!ref.current) return true;
+        // Check if event target is the ref element itself or any of its children
+        const isInside = ref.current.contains(event.target);
+        return !isInside;
+      };
+
+      if (isClickOutside(fixVersionsDropdownRef)) {
         setFixVersionsDropdownOpen(false);
       }
-      if (projectsDropdownRef.current && !projectsDropdownRef.current.contains(event.target)) {
+      if (isClickOutside(projectsDropdownRef)) {
         setProjectsDropdownOpen(false);
       }
-      if (sprintsDropdownRef.current && !sprintsDropdownRef.current.contains(event.target)) {
+      if (isClickOutside(sprintsDropdownRef)) {
         setSprintsDropdownOpen(false);
       }
-      if (epicStatusDropdownRef.current && !epicStatusDropdownRef.current.contains(event.target)) {
+      if (isClickOutside(epicStatusDropdownRef)) {
         setEpicStatusDropdownOpen(false);
       }
-      if (storyStatusDropdownRef.current && !storyStatusDropdownRef.current.contains(event.target)) {
+      if (isClickOutside(storyStatusDropdownRef)) {
         setStoryStatusDropdownOpen(false);
       }
-      if (bugStatusDropdownRef.current && !bugStatusDropdownRef.current.contains(event.target)) {
+      if (isClickOutside(bugStatusDropdownRef)) {
         setBugStatusDropdownOpen(false);
       }
-      if (moreFiltersDropdownRef.current && !moreFiltersDropdownRef.current.contains(event.target)) {
+      if (isClickOutside(moreFiltersDropdownRef)) {
         setMoreFiltersDropdownOpen(false);
         setSelectedFieldForFilter(null);
       }
-      if (loadConfigDropdownRef.current && !loadConfigDropdownRef.current.contains(event.target)) {
+      if (isClickOutside(loadConfigDropdownRef)) {
         setLoadConfigDropdownOpen(false);
       }
     }
+    
+    // Use both mousedown and click events to catch all types of interactions
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('click', handleClickOutside);
+    
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('click', handleClickOutside);
+    };
   }, []);
 
   // Load available fields for "More Filters" on mount
@@ -319,15 +463,15 @@ function App() {
             const configResult = await invoke('loadUserConfig', { configName: result.data.defaultConfig });
             if (configResult.success && configResult.data) {
               const config = configResult.data;
-              setSelectedProjects(config.selectedProjects || []);
+              // Note: Do NOT auto-load selectedProjects - user should always start fresh
+              // setSelectedProjects(config.selectedProjects || []);
               // Note: selectedSprints will be set after sprints are fetched
               // Store them temporarily to apply after sprints load
               if (config.selectedSprints?.length > 0) {
                 window._pendingDefaultSprints = config.selectedSprints;
               }
-              setSelectedEpicStatuses(config.selectedEpicStatuses || []);
-              setSelectedStoryStatuses(config.selectedStoryStatuses || []);
-              setSelectedBugStatuses(config.selectedBugStatuses || []);
+              setSelectedTypes(config.selectedTypes || []);
+              setSelectedStatuses(config.selectedStatuses || []);
               setAdditionalFilters(config.additionalFilters || []);
               setDefaultConfigLoaded(true);
             }
@@ -418,12 +562,10 @@ function App() {
   useEffect(() => {
     // Clear statuses if nothing selected
     if (selectedFixVersions.length === 0 && selectedProjects.length === 0) {
-      setEpicStatusOptions([]);
-      setStoryStatusOptions([]);
-      setBugStatusOptions([]);
-      setSelectedEpicStatuses([]);
-      setSelectedStoryStatuses([]);
-      setSelectedBugStatuses([]);
+      setTypeOptions([]);
+      setStatusOptions([]);
+      setSelectedTypes([]);
+      setSelectedStatuses([]);
       return;
     }
 
@@ -447,19 +589,18 @@ function App() {
         const result = await invoke('getStatusesForProjects', { projectKeys });
         
         if (result.success && result.data) {
-          setEpicStatusOptions(result.data.epicStatuses || []);
-          setStoryStatusOptions(result.data.storyStatuses || []);
-          setBugStatusOptions(result.data.bugStatuses || []);
+          // Extract unique types and statuses from the result
+          setTypeOptions(result.data.types || []);
+          setStatusOptions(result.data.statuses || []);
           
           // Clear selections that are no longer valid
-          setSelectedEpicStatuses(prev => prev.filter(s => result.data.epicStatuses.includes(s)));
-          setSelectedStoryStatuses(prev => prev.filter(s => result.data.storyStatuses.includes(s)));
-          setSelectedBugStatuses(prev => prev.filter(s => result.data.bugStatuses.includes(s)));
+          setSelectedTypes(prev => prev.filter(t => (result.data.types || []).includes(t)));
+          setSelectedStatuses(prev => prev.filter(s => (result.data.statuses || []).includes(s)));
         } else {
-          console.warn('Failed to load statuses:', result.error);
+          console.warn('Failed to load types and statuses:', result.error);
         }
       } catch (err) {
-        console.warn('Failed to load statuses:', err.message);
+        console.warn('Failed to load types and statuses:', err.message);
       } finally {
         setLoadingStatuses(false);
       }
@@ -495,37 +636,30 @@ function App() {
     // setSelectedFixVersions([]);
   }, []);
 
-  // Handle epic status checkbox toggle
-  const handleEpicStatusToggle = useCallback((status) => {
-    setSelectedEpicStatuses(prev => {
-      if (prev.includes(status)) {
-        return prev.filter(s => s !== status);
+  // Handle type checkbox toggle
+  const handleTypeToggle = useCallback((type) => {
+    setSelectedTypes(prev => {
+      if (prev.includes(type)) {
+        return prev.filter(t => t !== type);
       } else {
-        return [...prev, status];
+        return [...prev, type];
       }
     });
+    // Close dropdown after selection
+    setTypeDropdownOpen(false);
   }, []);
 
-  // Handle story status checkbox toggle
-  const handleStoryStatusToggle = useCallback((status) => {
-    setSelectedStoryStatuses(prev => {
+  // Handle status checkbox toggle
+  const handleStatusToggle = useCallback((status) => {
+    setSelectedStatuses(prev => {
       if (prev.includes(status)) {
         return prev.filter(s => s !== status);
       } else {
         return [...prev, status];
       }
     });
-  }, []);
-
-  // Handle bug status checkbox toggle
-  const handleBugStatusToggle = useCallback((status) => {
-    setSelectedBugStatuses(prev => {
-      if (prev.includes(status)) {
-        return prev.filter(s => s !== status);
-      } else {
-        return [...prev, status];
-      }
-    });
+    // Close dropdown after selection
+    setStatusDropdownOpen(false);
   }, []);
 
   // Handle sprint checkbox toggle
@@ -564,6 +698,7 @@ function App() {
   // Add a new filter
   const handleAddFilter = useCallback((field) => {
     setSelectedFieldForFilter(field);
+    // Keep dropdown open so user can enter value, but it will close when they confirm
     // Pre-fetch values for select/multi-select fields
     if (field.type === 'select' || field.type === 'multi-select') {
       fetchFieldValues(field.id);
@@ -593,9 +728,8 @@ function App() {
     const config = {
       selectedProjects,
       selectedSprints,
-      selectedEpicStatuses,
-      selectedStoryStatuses,
-      selectedBugStatuses,
+      selectedTypes,
+      selectedStatuses,
       additionalFilters
     };
     
@@ -621,7 +755,7 @@ function App() {
     } catch (err) {
       setError({ title: 'Failed to save config', message: err.message });
     }
-  }, [selectedProjects, selectedSprints, selectedEpicStatuses, selectedStoryStatuses, selectedBugStatuses, additionalFilters]);
+  }, [selectedProjects, selectedSprints, selectedTypes, selectedStatuses, additionalFilters]);
   
   const handleLoadConfig = useCallback(async (configName) => {
     try {
@@ -630,9 +764,8 @@ function App() {
         const config = result.data;
         setSelectedProjects(config.selectedProjects || []);
         setSelectedSprints(config.selectedSprints || []);
-        setSelectedEpicStatuses(config.selectedEpicStatuses || []);
-        setSelectedStoryStatuses(config.selectedStoryStatuses || []);
-        setSelectedBugStatuses(config.selectedBugStatuses || []);
+        setSelectedTypes(config.selectedTypes || []);
+        setSelectedStatuses(config.selectedStatuses || []);
         setAdditionalFilters(config.additionalFilters || []);
         setLoadConfigDropdownOpen(false);
       }
@@ -654,8 +787,11 @@ function App() {
 
   // Load graph data
   const handleLoadFlow = useCallback(async () => {
-    if (selectedSprints.length === 0) {
-      setError({ title: 'No sprints selected', message: 'Please select at least one sprint to visualize.' });
+    // Data retrieval logic: Use filters selected in Projects, Type, Status, More Filters
+    // All filters are now optional
+    
+    if (selectedProjects.length === 0) {
+      setError({ title: 'No projects selected', message: 'Please select at least one project to visualize.' });
       return;
     }
 
@@ -671,12 +807,29 @@ function App() {
         value: f.value
       }));
       
-      const result = await invoke('getSprintGraph', { 
-        sprintIds: selectedSprints,
+      // Prepare request payload - prefer sprints if selected, otherwise use projects
+      const requestPayload = {
+        // Type and Status filters are optional (only include if selected)
+        ...(selectedTypes.length > 0 && { types: selectedTypes }),
+        ...(selectedStatuses.length > 0 && { statuses: selectedStatuses }),
+        // Additional filters from More Filters dropdown
         additionalFilters: filtersForBackend.length > 0 ? filtersForBackend : undefined
-      });
+      };
+      
+      if (selectedSprints.length > 0) {
+        // Use sprints if available (selected via More Filters or saved config)
+        requestPayload.sprintIds = selectedSprints;
+        console.log('Loading flow with', selectedSprints.length, 'sprints, types:', selectedTypes.join(','), ', statuses:', selectedStatuses.join(','));
+      } else {
+        // No sprints selected - use projects directly
+        requestPayload.projectKeys = selectedProjects;
+        console.log('Loading flow with', selectedProjects.length, 'projects, types:', selectedTypes.join(','), ', statuses:', selectedStatuses.join(','));
+      }
+      
+      const result = await invoke('getSprintGraph', requestPayload);
       if (result.success) {
         setGraphData(result.data);
+        setFlowLoaded(true);  // Mark that flow has been loaded at least once
       } else {
         setError({ title: 'Failed to load dependency graph', message: result.error });
       }
@@ -685,30 +838,73 @@ function App() {
     } finally {
       setLoadingGraph(false);
     }
-  }, [selectedSprints, additionalFilters]);
+  }, [selectedProjects, selectedTypes, selectedStatuses, selectedSprints, additionalFilters]);
 
   // Dismiss error
   const dismissError = useCallback(() => {
     setError(null);
   }, []);
 
-  // Auto-load graph for ProjectPage after sprints are selected
+  // Dynamic auto-refresh: Automatically load/refresh flow when filter criteria change
+  // This provides a seamless experience without needing to click "Load Flow" button
+  const lastLoadParamsRef = useRef(null);
+  
+  // Click-away listener to close dropdowns
   useEffect(() => {
-    if (isProjectPage && !autoLoadTriggered && selectedSprints.length > 0 && !loadingSprints && !loadingStatuses) {
-      console.log('ProjectPage: Auto-loading flow with sprints:', selectedSprints);
+    const handleClickAway = (event) => {
+      if (typeDropdownRef.current && !typeDropdownRef.current.contains(event.target)) {
+        setTypeDropdownOpen(false);
+      }
+      if (statusDropdownRef.current && !statusDropdownRef.current.contains(event.target)) {
+        setStatusDropdownOpen(false);
+      }
+    };
+    
+    document.addEventListener('mousedown', handleClickAway);
+    return () => document.removeEventListener('mousedown', handleClickAway);
+  }, []);
+  
+  useEffect(() => {
+    // Don't auto-load while statuses are still loading
+    if (loadingStatuses || loadingProjects) {
+      return;
+    }
+    
+    // Requirement: at least one project (other filters are optional)
+    if (selectedProjects.length === 0) {
+      return;
+    }
+    
+    // Create a fingerprint of current filter state (including optional type/status filters)
+    const currentParams = JSON.stringify({
+      projects: [...selectedProjects].sort(),
+      types: [...selectedTypes].sort(),
+      statuses: [...selectedStatuses].sort(),
+      sprints: [...selectedSprints].sort(),
+      additionalFilters: additionalFilters
+    });
+    
+    // Only reload if params actually changed (avoid infinite loops)
+    if (lastLoadParamsRef.current === currentParams) {
+      return;
+    }
+    
+    // Skip the very first auto-load if we're still initializing
+    if (lastLoadParamsRef.current === null && !autoLoadTriggered) {
+      // First time - mark as triggered and do initial load
+      console.log('Dynamic auto-refresh: Initial load with', selectedProjects.length, 'projects,', selectedTypes.length, 'types,', selectedStatuses.length, 'statuses');
+      lastLoadParamsRef.current = currentParams;
       setAutoLoadTriggered(true);
       handleLoadFlow();
+      return;
     }
-  }, [isProjectPage, autoLoadTriggered, selectedSprints, loadingSprints, loadingStatuses, handleLoadFlow]);
-
-  // Auto-load graph when default config is loaded (GlobalPage only)
-  useEffect(() => {
-    if (defaultConfigLoaded && !isProjectPage && !autoLoadTriggered && selectedSprints.length > 0 && !loadingSprints && !loadingStatuses) {
-      console.log('Default config: Auto-loading flow with sprints:', selectedSprints);
-      setAutoLoadTriggered(true);
-      handleLoadFlow();
-    }
-  }, [defaultConfigLoaded, isProjectPage, autoLoadTriggered, selectedSprints, loadingSprints, loadingStatuses, handleLoadFlow]);
+    
+    // Params changed - refresh the flow
+    console.log('Dynamic auto-refresh: Filter criteria changed, refreshing flow');
+    lastLoadParamsRef.current = currentParams;
+    handleLoadFlow();
+    
+  }, [selectedProjects, selectedTypes, selectedStatuses, selectedSprints, additionalFilters, loadingStatuses, loadingProjects, autoLoadTriggered, handleLoadFlow]);
 
   // Memoized status helper functions
   const getStatusBadgeClass = useCallback((statusCategory) => {
@@ -764,25 +960,23 @@ function App() {
       ? graphData.nodes 
       : graphData.nodes.filter(n => !n.isExternal);
 
-    // ===== BIDIRECTIONAL CASCADING FILTER LOGIC =====
+    // ===== SMART PARENT PRESERVATION FILTER LOGIC =====
+    // 
+    // Core Principle: NO CHILD SHOULD BE ORPHAN - backward parent compatibility always applies
+    // 
+    // Hierarchy: Epic → Story → Bug (Story is treated as parent of Bug even without explicit link)
     // 
     // Rules:
-    // 1. Epic is visible if: matches Epic Status filter, OR has a visible child (Story/Bug)
-    // 2. Story is visible if: matches Story Status filter AND (parent Epic is visible OR no Epic)
-    // 3. Bug is visible if: matches Bug Status filter AND (parent Epic is visible OR no Epic)
+    // 1. If a Bug is visible, its parent Story (if any) AND parent Epic (if any) MUST be visible
+    // 2. If a Story is visible, its parent Epic (if any) MUST be visible
+    // 3. Filter matching:
+    //    - Empty filter = all items of that type pass
+    //    - Non-empty filter = only matching items pass, BUT parents are still added for visible children
     // 
-    // The filter works bidirectionally:
-    // - Top-down: Epic filter restricts which Stories/Bugs are candidates
-    // - Bottom-up: Visible Stories/Bugs force their parent Epic to be visible
-
-    // Build parent-child relationships (Epic -> Story/Bug)
-    const nodeToEpicMap = new Map(); // nodeKey -> epicKey
-    
-    filteredNodes.forEach(node => {
-      if (node.epicKey) {
-        nodeToEpicMap.set(node.key, node.epicKey);
-      }
-    });
+    // Algorithm:
+    // 1. First, identify all parent-child relationships BEFORE filtering
+    // 2. Apply status filters to determine which items "match" their respective filters
+    // 3. For items that match: make them visible AND cascade up to make all parents visible
 
     // Helper to check issue type
     const getIssueTypeCategory = (node) => {
@@ -793,15 +987,108 @@ function App() {
       return 'other';
     };
 
+    // Build node lookup maps for quick access
+    const nodeByKey = new Map(); // key -> node
+    filteredNodes.forEach(node => nodeByKey.set(node.key, node));
+
+    // ===== Step 1: Build ALL parent-child relationships BEFORE filtering =====
+    // This includes relationships from:
+    // - node.epicKey field (Story/Bug -> Epic)
+    // - parent-child edges (Epic -> Story, Story -> Bug)
+    // - blocking links (Story "is blocked by" Bug - treat as parent-child for hierarchy)
+    
+    const nodeToEpicMap = new Map();    // nodeKey -> epicKey (for Stories and Bugs)
+    const bugToStoryMap = new Map();    // bugKey -> storyKey (Bug -> parent Story)
+    const storyToEpicMap = new Map();   // storyKey -> epicKey
+    
+    // First, populate from node.epicKey field
+    filteredNodes.forEach(node => {
+      if (node.epicKey) {
+        nodeToEpicMap.set(node.key, node.epicKey);
+        if (getIssueTypeCategory(node) === 'story') {
+          storyToEpicMap.set(node.key, node.epicKey);
+        }
+      }
+    });
+    
+    // Next, build relationships from edges (including graphData.edges before filtering)
+    // We use graphData.edges here to capture ALL relationships, not just filtered ones
+    graphData.edges.forEach(edge => {
+      const parentNode = nodeByKey.get(edge.from);
+      const childNode = nodeByKey.get(edge.to);
+      
+      if (!parentNode || !childNode) return;
+      
+      const parentType = getIssueTypeCategory(parentNode);
+      const childType = getIssueTypeCategory(childNode);
+      
+      if (edge.type === 'parent-child') {
+        if (parentType === 'epic') {
+          // Epic -> Story or Epic -> Bug
+          if (!nodeToEpicMap.has(edge.to)) {
+            nodeToEpicMap.set(edge.to, edge.from);
+          }
+          if (childType === 'story') {
+            storyToEpicMap.set(edge.to, edge.from);
+          }
+        } else if (parentType === 'story' && childType === 'bug') {
+          // Story -> Bug (explicit parent-child)
+          if (!bugToStoryMap.has(edge.to)) {
+            bugToStoryMap.set(edge.to, edge.from);
+          }
+          // Also propagate epic from story to bug if story has an epic
+          if (storyToEpicMap.has(edge.from) && !nodeToEpicMap.has(edge.to)) {
+            nodeToEpicMap.set(edge.to, storyToEpicMap.get(edge.from));
+          }
+        }
+      } else if (edge.type === 'blocks') {
+        // Story "is blocked by" Bug - treat Bug as child of Story for layout
+        // (edge.from is blocker, edge.to is blocked)
+        // If a Story is blocked by a Bug, associate the Bug with that Story
+        if (parentType === 'story' && childType === 'bug') {
+          if (!bugToStoryMap.has(edge.to)) {
+            bugToStoryMap.set(edge.to, edge.from);
+          }
+        }
+        // Also: Bug blocks Story (Bug -> Story edge where Bug is from)
+        if (parentType === 'bug' && childType === 'story') {
+          if (!bugToStoryMap.has(edge.from)) {
+            bugToStoryMap.set(edge.from, edge.to);
+          }
+        }
+      }
+    });
+
     // Helper to check if status matches filter
+    // IMPORTANT: Empty filter = NO items pass (purely filter-based)
+    // Smart Parent Preservation will add parents of visible children separately
     const statusMatches = (node, statusList) => {
-      if (statusList.length === 0) return true; // No filter = all pass
+      if (statusList.length === 0) return false; // No filter = nothing passes
       return statusList.some(status => 
         node.statusName?.toLowerCase() === status.toLowerCase()
       );
     };
 
-    // Step 1: Determine which items match their respective status filters
+    // Helper to check if item is overdue (using backend-calculated riskFlags)
+    const isOverdue = (node) => {
+      return node.riskFlags && node.riskFlags.includes('OVERDUE');
+    };
+
+    // Debug: Log overdue filter states and overdue items
+    if (showOverdueIssuesOnly) {
+      console.log('Overdue Issues filter active');
+      const overdueItems = filteredNodes.filter(n => isOverdue(n));
+      console.log('Items with OVERDUE flag:', overdueItems.map(n => ({ 
+        key: n.key, 
+        issueType: n.issueType, 
+        riskFlags: n.riskFlags,
+        dueDate: n.dueDate,
+        statusCategory: n.statusCategory
+      })));
+    }
+
+    // ===== Step 2: Determine which items match their respective status filters =====
+    // Overdue filters work as AND conditions with status filters
     const epicMatchesFilter = new Map(); // epicKey -> boolean
     const storyMatchesFilter = new Map(); // storyKey -> boolean
     const bugMatchesFilter = new Map(); // bugKey -> boolean
@@ -809,85 +1096,160 @@ function App() {
     filteredNodes.forEach(node => {
       const category = getIssueTypeCategory(node);
       if (category === 'epic') {
-        epicMatchesFilter.set(node.key, statusMatches(node, selectedEpicStatuses));
+        // Match if type matches AND status matches
+        const typeMatches = selectedTypes.length === 0 || selectedTypes.includes('Epic');
+        const statusMatch = statusMatches(node, selectedStatuses);
+        epicMatchesFilter.set(node.key, typeMatches && statusMatch);
       } else if (category === 'story') {
-        storyMatchesFilter.set(node.key, statusMatches(node, selectedStoryStatuses));
+        // Story: match type AND status AND (if overdue filter is on, must be overdue)
+        const typeMatches = selectedTypes.length === 0 || selectedTypes.includes('Story');
+        const statusMatch = statusMatches(node, selectedStatuses);
+        const passesOverdueFilter = !showOverdueIssuesOnly || isOverdue(node);
+        storyMatchesFilter.set(node.key, typeMatches && statusMatch && passesOverdueFilter);
       } else if (category === 'bug') {
-        bugMatchesFilter.set(node.key, statusMatches(node, selectedBugStatuses));
+        // Bug: match type AND status AND (if overdue filter is on, must be overdue)
+        const typeMatches = selectedTypes.length === 0 || selectedTypes.includes('Bug');
+        const statusMatch = statusMatches(node, selectedStatuses);
+        const passesOverdueFilter = !showOverdueIssuesOnly || isOverdue(node);
+        bugMatchesFilter.set(node.key, typeMatches && statusMatch && passesOverdueFilter);
       }
     });
 
-    // Step 2: Calculate visibility with bidirectional logic
+    // ===== Step 3: Smart Parent Preservation - Calculate visibility =====
+    // Key insight: We work BOTTOM-UP. Start with lowest level items that match filters,
+    // then cascade UP to ensure all parents are visible.
+    
     const visibleNodeKeys = new Set();
-
-    // First pass: Add epics that match their filter
-    filteredNodes.forEach(node => {
-      if (getIssueTypeCategory(node) === 'epic' && epicMatchesFilter.get(node.key)) {
-        visibleNodeKeys.add(node.key);
-      }
-    });
-
-    // Second pass: Add stories that match filter AND have visible parent epic (or no epic)
-    filteredNodes.forEach(node => {
+    
+    // Helper function to make a node and ALL its ancestors visible
+    // NOTE: When overdue filters are active, only add parents that pass the overdue criteria
+    const makeVisibleWithAncestors = (nodeKey) => {
+      const node = nodeByKey.get(nodeKey);
+      if (!node) return;
+      
+      visibleNodeKeys.add(nodeKey);
+      
       const category = getIssueTypeCategory(node);
-      if (category === 'story') {
-        const matchesFilter = storyMatchesFilter.get(node.key);
-        const parentEpic = nodeToEpicMap.get(node.key);
-        const parentVisible = !parentEpic || visibleNodeKeys.has(parentEpic);
-        
-        if (matchesFilter && parentVisible) {
-          visibleNodeKeys.add(node.key);
-          // Bottom-up: If story is visible, ensure parent epic is visible
-          if (parentEpic) {
-            visibleNodeKeys.add(parentEpic);
-          }
-        }
-      }
-    });
-
-    // Third pass: Add bugs that match filter AND have visible parent epic (or no epic)
-    // Also respect existing story-link logic if applicable
-    filteredNodes.forEach(node => {
-      const category = getIssueTypeCategory(node);
+      
       if (category === 'bug') {
-        const matchesFilter = bugMatchesFilter.get(node.key);
-        const parentEpic = nodeToEpicMap.get(node.key);
-        const parentVisible = !parentEpic || visibleNodeKeys.has(parentEpic);
-        
-        if (matchesFilter && parentVisible) {
-          visibleNodeKeys.add(node.key);
-          // Bottom-up: If bug is visible, ensure parent epic is visible
-          if (parentEpic) {
-            visibleNodeKeys.add(parentEpic);
+        // Bug: Make parent Story visible (if any), then Epic
+        // For overdue bugs, ALWAYS show their parent story to maintain relationship chain
+        // (even if the story itself is not overdue)
+        const parentStory = bugToStoryMap.get(nodeKey);
+        if (parentStory && nodeByKey.has(parentStory)) {
+          // Always add parent story to show the relationship chain
+          visibleNodeKeys.add(parentStory);
+          // Also make the story's epic visible
+          const storyEpic = nodeToEpicMap.get(parentStory) || storyToEpicMap.get(parentStory);
+          if (storyEpic && nodeByKey.has(storyEpic)) {
+            visibleNodeKeys.add(storyEpic);
           }
         }
+        // Also check direct epic link (bug directly under epic, no story)
+        const parentEpic = nodeToEpicMap.get(nodeKey);
+        if (parentEpic && nodeByKey.has(parentEpic)) {
+          visibleNodeKeys.add(parentEpic);
+        }
+      } else if (category === 'story') {
+        // Story: Make parent Epic visible
+        const parentEpic = nodeToEpicMap.get(nodeKey) || storyToEpicMap.get(nodeKey);
+        if (parentEpic && nodeByKey.has(parentEpic)) {
+          visibleNodeKeys.add(parentEpic);
+        }
+      }
+      // Epic: No parent to add
+    };
+
+    // Pass 1: Add all Epics that match their filter
+    // BUT when showOverdueIssuesOnly is active, skip this pass entirely!
+    // Epics will only be added as ancestors of overdue stories/bugs.
+    if (!showOverdueIssuesOnly) {
+      filteredNodes.forEach(node => {
+        if (getIssueTypeCategory(node) === 'epic' && epicMatchesFilter.get(node.key)) {
+          visibleNodeKeys.add(node.key);
+        }
+      });
+    }
+
+    if (showOverdueIssuesOnly) {
+      console.log('After Pass 1 (Epics - skipped due to overdue filter):', Array.from(visibleNodeKeys));
+    }
+
+    // Pass 2: Add all Stories that match their filter AND cascade up to parents
+    filteredNodes.forEach(node => {
+      if (getIssueTypeCategory(node) === 'story' && storyMatchesFilter.get(node.key)) {
+        makeVisibleWithAncestors(node.key);
       }
     });
 
-    // Fourth pass: Re-check stories/bugs under newly visible epics (from bottom-up)
-    // This handles the case where a bug made an epic visible, and now stories under that epic should be considered
+    if (showOverdueIssuesOnly) {
+      console.log('After Pass 2 (Stories):', Array.from(visibleNodeKeys));
+      // Log which stories matched the filter
+      const matchedStories = filteredNodes.filter(n => 
+        getIssueTypeCategory(n) === 'story' && storyMatchesFilter.get(n.key)
+      );
+      console.log('Stories that matched filter:', matchedStories.map(s => ({
+        key: s.key,
+        isOverdue: isOverdue(s),
+        riskFlags: s.riskFlags,
+        statusName: s.statusName
+      })));
+    }
+
+    // Pass 3: Add all Bugs that match their filter AND cascade up to parents (Story AND Epic)
+    filteredNodes.forEach(node => {
+      if (getIssueTypeCategory(node) === 'bug' && bugMatchesFilter.get(node.key)) {
+        makeVisibleWithAncestors(node.key);
+      }
+    });
+
+    // Pass 4: For Bugs that don't have a known Story parent but DO have an Epic,
+    // ensure orphan bugs get their potential story parents added from blocking relationships
+    // This handles the case where blocking relationships weren't captured initially
+    // For overdue bugs, ALWAYS add story parents to show the full relationship chain
     filteredNodes.forEach(node => {
       const category = getIssueTypeCategory(node);
-      const parentEpic = nodeToEpicMap.get(node.key);
-      
-      if (category === 'story' && !visibleNodeKeys.has(node.key)) {
-        const matchesFilter = storyMatchesFilter.get(node.key);
-        const parentVisible = !parentEpic || visibleNodeKeys.has(parentEpic);
-        if (matchesFilter && parentVisible) {
-          visibleNodeKeys.add(node.key);
-        }
-      }
-      
-      if (category === 'bug' && !visibleNodeKeys.has(node.key)) {
-        const matchesFilter = bugMatchesFilter.get(node.key);
-        const parentVisible = !parentEpic || visibleNodeKeys.has(parentEpic);
-        if (matchesFilter && parentVisible) {
-          visibleNodeKeys.add(node.key);
+      if (category === 'bug' && visibleNodeKeys.has(node.key)) {
+        // Bug is visible - check if there's a story linked via blocking edges
+        if (!bugToStoryMap.has(node.key)) {
+          // Bug has no explicit story parent - find stories from edges
+          graphData.edges.forEach(edge => {
+            if (edge.type === 'blocks') {
+              // Check if this bug blocks a story
+              if (edge.from === node.key) {
+                const blockedNode = nodeByKey.get(edge.to);
+                if (blockedNode && getIssueTypeCategory(blockedNode) === 'story') {
+                  // Always add story to show relationship chain
+                  visibleNodeKeys.add(edge.to);
+                  bugToStoryMap.set(node.key, edge.to); // Record relationship
+                  // Also add the story's epic
+                  const storyEpic = nodeToEpicMap.get(edge.to) || storyToEpicMap.get(edge.to);
+                  if (storyEpic && nodeByKey.has(storyEpic)) {
+                    visibleNodeKeys.add(storyEpic);
+                  }
+                }
+              }
+              // Check if this bug is blocked by a story (reverse direction)
+              if (edge.to === node.key) {
+                const blockerNode = nodeByKey.get(edge.from);
+                if (blockerNode && getIssueTypeCategory(blockerNode) === 'story') {
+                  // Always add story to show relationship chain
+                  visibleNodeKeys.add(edge.from);
+                  bugToStoryMap.set(node.key, edge.from);
+                  // Also add the story's epic
+                  const storyEpic = nodeToEpicMap.get(edge.from) || storyToEpicMap.get(edge.from);
+                  if (storyEpic && nodeByKey.has(storyEpic)) {
+                    visibleNodeKeys.add(storyEpic);
+                  }
+                }
+              }
+            }
+          });
         }
       }
     });
 
-    // Add 'other' types (not filtered by status, but respect epic parent if any)
+    // Pass 5: Add 'other' types (not filtered by status, but respect epic parent if any)
     filteredNodes.forEach(node => {
       const category = getIssueTypeCategory(node);
       if (category === 'other' && !node.isExternal) {
@@ -1001,10 +1363,10 @@ function App() {
     // Build parent-to-children mapping for hierarchical layout
     // Supports: Epic → Story, Epic → Bug, Story → Bug (via parent-child OR blocking links)
     const epicChildrenMap = new Map(); // epicKey -> { stories: [], bugs: [] }
-    const storyChildrenMap = new Map(); // storyKey -> { bugs: [] }
+    const storyChildrenMapLayout = new Map(); // storyKey -> { bugs: [] } - for layout purposes
     const storiesWithEpic = new Set();
     const bugsWithParent = new Set(); // Bugs that have either Epic or Story as parent
-    const storyToEpicMap = new Map(); // storyKey -> epicKey (to find epic for bug's story)
+    const layoutStoryToEpicMap = new Map(); // storyKey -> epicKey (for layout, tracks from edges)
     
     // First, find parent-child relationships from edges
     filteredEdges.forEach(edge => {
@@ -1023,7 +1385,7 @@ function App() {
             if (childType === 'story' || childType === 'task') {
               epicChildrenMap.get(edge.from).stories.push(childNode);
               storiesWithEpic.add(edge.to);
-              storyToEpicMap.set(edge.to, edge.from); // Track which epic this story belongs to
+              layoutStoryToEpicMap.set(edge.to, edge.from); // Track which epic this story belongs to
             } else if (childType === 'bug') {
               epicChildrenMap.get(edge.from).bugs.push(childNode);
               bugsWithParent.add(edge.to);
@@ -1031,10 +1393,10 @@ function App() {
           } else if (parentType === 'story' || parentType === 'task') {
             // Story/Task is parent of Bug
             if (childType === 'bug') {
-              if (!storyChildrenMap.has(edge.from)) {
-                storyChildrenMap.set(edge.from, { bugs: [] });
+              if (!storyChildrenMapLayout.has(edge.from)) {
+                storyChildrenMapLayout.set(edge.from, { bugs: [] });
               }
-              storyChildrenMap.get(edge.from).bugs.push(childNode);
+              storyChildrenMapLayout.get(edge.from).bugs.push(childNode);
               bugsWithParent.add(edge.to);
             }
           }
@@ -1056,13 +1418,13 @@ function App() {
           if ((fromType === 'story' || fromType === 'task') && toType === 'bug') {
             if (!bugsWithParent.has(edge.to)) {
               // Bug doesn't have a parent yet, associate with this story
-              if (!storyChildrenMap.has(edge.from)) {
-                storyChildrenMap.set(edge.from, { bugs: [] });
+              if (!storyChildrenMapLayout.has(edge.from)) {
+                storyChildrenMapLayout.set(edge.from, { bugs: [] });
               }
               // Check if bug is already in the list
-              const existingBugs = storyChildrenMap.get(edge.from).bugs;
+              const existingBugs = storyChildrenMapLayout.get(edge.from).bugs;
               if (!existingBugs.find(b => b.key === edge.to)) {
-                storyChildrenMap.get(edge.from).bugs.push(toNode);
+                storyChildrenMapLayout.get(edge.from).bugs.push(toNode);
                 bugsWithParent.add(edge.to);
               }
             }
@@ -1110,7 +1472,6 @@ function App() {
       // Process each epic and its children as a "row"
       group.epics.forEach((epic, epicIndex) => {
         const children = epicChildrenMap.get(epic.key) || { stories: [], bugs: [] };
-        const rowHeight = Math.max(1, children.stories.length, children.bugs.length) * (nodeHeight + verticalGap);
         
         // Position epic at start of row
         let columnX = columnStartX;
@@ -1123,91 +1484,143 @@ function App() {
         columnX += nodeWidth + horizontalGap;
         
         // Position stories in next column, stacked vertically
-        // Also collect bugs that are children of these stories
-        let storyBugs = [];
+        // Keep track of which bugs belong to which story
+        const storyPositions = []; // { story, y }
+        const bugsByStory = new Map(); // storyKey -> { position, bugs: [] }
+        
         children.stories.forEach((story, idx) => {
+          const storyY = projectStartY + idx * (nodeHeight + verticalGap);
           nodePositions.set(story.key, {
             x: columnX,
-            y: projectStartY + idx * (nodeHeight + verticalGap),
+            y: storyY,
             projectKey,
             columnType: 'story'
           });
-          // Collect bugs that are children of this story
-          const storyChildren = storyChildrenMap.get(story.key);
-          if (storyChildren) {
-            storyBugs = storyBugs.concat(storyChildren.bugs);
+          storyPositions.push({ story, y: storyY });
+          
+          // Initialize tracking for this story's bugs
+          const storyChildren = storyChildrenMapLayout.get(story.key);
+          if (storyChildren && storyChildren.bugs.length > 0) {
+            bugsByStory.set(story.key, {
+              position: storyY,
+              bugs: storyChildren.bugs
+            });
           }
         });
         if (children.stories.length > 0) columnX += nodeWidth + horizontalGap;
         
-        // Position bugs: combine epic's direct bugs + story's child bugs
-        const allBugsInRow = [...children.bugs, ...storyBugs];
-        allBugsInRow.forEach((bug, idx) => {
-          nodePositions.set(bug.key, {
-            x: columnX,
-            y: projectStartY + idx * (nodeHeight + verticalGap),
-            projectKey,
-            columnType: 'bug'
-          });
-        });
-        if (allBugsInRow.length > 0) columnX += nodeWidth + horizontalGap;
+        // Position epic's direct bugs (not belonging to any story) in bug column
+        // They should be stacked after all the story-based bugs
+        let directBugIndex = 0;
+        const bugColumnX = columnX;
         
-        // Recalculate row height considering all children
-        const actualRowHeight = Math.max(1, children.stories.length, allBugsInRow.length) * (nodeHeight + verticalGap);
-        
-        maxWidth = Math.max(maxWidth, columnX);
-        projectStartY += actualRowHeight + 10; // Gap between epic rows
-      });
-      
-      // Position orphan stories (not under any epic) and their bug children
-      const orphanStories = group.stories.filter(s => !storiesWithEpic.has(s.key));
-      if (orphanStories.length > 0) {
-        let columnX = columnStartX + nodeWidth + horizontalGap; // Skip epic column
-        let orphanStoryBugs = [];
-        orphanStories.forEach((story, idx) => {
-          nodePositions.set(story.key, {
-            x: columnX,
-            y: projectStartY + idx * (nodeHeight + verticalGap),
-            projectKey,
-            columnType: 'story'
-          });
-          // Collect bugs that are children of this orphan story
-          const storyChildren = storyChildrenMap.get(story.key);
-          if (storyChildren) {
-            orphanStoryBugs = orphanStoryBugs.concat(storyChildren.bugs);
-          }
-        });
-        
-        // Position bugs that are children of orphan stories
-        if (orphanStoryBugs.length > 0) {
-          const bugColumnX = columnX + nodeWidth + horizontalGap;
-          orphanStoryBugs.forEach((bug, idx) => {
+        // Position bugs grouped by their parent story, aligned with that story
+        for (const [storyKey, { position: storyY, bugs: storyBugs }] of bugsByStory.entries()) {
+          storyBugs.forEach((bug, idx) => {
             nodePositions.set(bug.key, {
               x: bugColumnX,
-              y: projectStartY + idx * (nodeHeight + verticalGap),
+              y: storyY + idx * (nodeHeight + verticalGap), // Offset from parent story
               projectKey,
               columnType: 'bug'
             });
           });
-          maxWidth = Math.max(maxWidth, bugColumnX + nodeWidth + horizontalGap);
-        } else {
-          maxWidth = Math.max(maxWidth, columnX + nodeWidth + horizontalGap);
         }
         
-        const orphanRowHeight = Math.max(orphanStories.length, orphanStoryBugs.length) * (nodeHeight + verticalGap);
-        projectStartY += orphanRowHeight + 10;
+        // Position epic's direct bugs (not children of any story)
+        const directBugs = children.bugs;
+        const bugRowStartY = projectStartY + Math.max(children.stories.length, 0) * (nodeHeight + verticalGap);
+        directBugs.forEach((bug, idx) => {
+          nodePositions.set(bug.key, {
+            x: bugColumnX,
+            y: bugRowStartY + idx * (nodeHeight + verticalGap),
+            projectKey,
+            columnType: 'bug'
+          });
+        });
+        
+        // Calculate actual row height
+        // Minimum height is enough for the epic itself (nodeHeight + gap)
+        const maxStoriesHeight = children.stories.length * (nodeHeight + verticalGap);
+        const maxBugsPerStory = Math.max(
+          0,
+          ...Array.from(bugsByStory.values()).map(({ bugs }) => bugs.length)
+        );
+        const maxBugsByStoryHeight = (children.stories.length + maxBugsPerStory - 1) * (nodeHeight + verticalGap);
+        const maxDirectBugsHeight = (Math.max(children.stories.length, directBugs.length)) * (nodeHeight + verticalGap);
+        // Ensure minimum height for the epic even if it has no children
+        const rowHeight = Math.max(nodeHeight + verticalGap, maxStoriesHeight, maxBugsByStoryHeight, maxDirectBugsHeight);
+        
+        if (children.bugs.length > 0 || bugsByStory.size > 0) columnX = bugColumnX + nodeWidth + horizontalGap;
+        
+        maxWidth = Math.max(maxWidth, columnX);
+        projectStartY += rowHeight + 10; // Gap between epic rows
+      });
+      
+      // Position orphan stories (not under any epic) and their bug children
+      // NOTE: This applies whether or not there are epics above
+      const orphanStories = group.stories.filter(s => !storiesWithEpic.has(s.key));
+      if (orphanStories.length > 0) {
+        // If we have no epics, start at projectContentStartY; if we have epics, start at current projectStartY
+        const orphanStoriesStartY = group.epics.length === 0 ? projectContentStartY : projectStartY;
+        let columnX = columnStartX + nodeWidth + horizontalGap; // Skip epic column
+        
+        // Track which bugs belong to which story
+        const orphanBugsByStory = new Map(); // storyKey -> { position, bugs: [] }
+        
+        orphanStories.forEach((story, idx) => {
+          const storyY = orphanStoriesStartY + idx * (nodeHeight + verticalGap);
+          nodePositions.set(story.key, {
+            x: columnX,
+            y: storyY,
+            projectKey,
+            columnType: 'story'
+          });
+          
+          // Initialize tracking for this story's bugs
+          const storyChildren = storyChildrenMapLayout.get(story.key);
+          if (storyChildren && storyChildren.bugs.length > 0) {
+            orphanBugsByStory.set(story.key, {
+              position: storyY,
+              bugs: storyChildren.bugs
+            });
+          }
+        });
+        
+        // Position bugs that are children of orphan stories, aligned with their parent
+        const bugColumnX = columnX + nodeWidth + horizontalGap;
+        for (const [storyKey, { position: storyY, bugs: storyBugs }] of orphanBugsByStory.entries()) {
+          storyBugs.forEach((bug, idx) => {
+            nodePositions.set(bug.key, {
+              x: bugColumnX,
+              y: storyY + idx * (nodeHeight + verticalGap), // Offset from parent story
+              projectKey,
+              columnType: 'bug'
+            });
+          });
+        }
+        
+        maxWidth = Math.max(maxWidth, bugColumnX + nodeWidth + horizontalGap);
+        
+        const maxBugsPerOrphanStory = Math.max(
+          0,
+          ...Array.from(orphanBugsByStory.values()).map(({ bugs }) => bugs.length)
+        );
+        const orphanRowHeight = (orphanStories.length + maxBugsPerOrphanStory) * (nodeHeight + verticalGap);
+        projectStartY = orphanStoriesStartY + orphanRowHeight + 10;  // Update projectStartY for next sections
       }
       
       // Position orphan bugs (not under any epic or story) at the START of the swimlane content
       // These go in a "virtual row" at the beginning, in the bug column
       // orphanBugs is already calculated above
+      // NOTE: Only position at top if there are no epics AND no orphan stories; otherwise position after other content
       if (orphanBugs.length > 0) {
+        const orphanBugsStartY = (group.epics.length === 0 && orphanStories.length === 0) ? projectContentStartY : projectStartY;
         // Use a 4th column (after others column) or rightmost position
         let columnX = columnStartX + 3 * (nodeWidth + horizontalGap); // Position in "others/orphan" column
         orphanBugs.forEach((bug, idx) => {
           nodePositions.set(bug.key, {
             x: columnX,
-            y: projectContentStartY + idx * (nodeHeight + verticalGap), // Start at top of swimlane content
+            y: orphanBugsStartY + idx * (nodeHeight + verticalGap), // Start at top of swimlane content
             projectKey,
             columnType: 'orphan-bug'
           });
@@ -1218,17 +1631,21 @@ function App() {
         const orphanBugsHeight = orphanBugs.length * (nodeHeight + verticalGap);
         const currentContentHeight = projectStartY - projectContentStartY;
         if (orphanBugsHeight > currentContentHeight) {
-          projectStartY = projectContentStartY + orphanBugsHeight + 10;
+          projectStartY = orphanBugsStartY + orphanBugsHeight + 10;
+        } else if (group.epics.length === 0 && orphanStories.length === 0) {
+          // If no epics and no stories, but we have orphan bugs, advance projectStartY
+          projectStartY = orphanBugsStartY + orphanBugsHeight + 10;
         }
       }
       
       // Position others (column 4, after orphan bugs column)
       if (group.others.length > 0) {
+        const othersStartY = projectContentStartY; // Always start at top for others
         let columnX = columnStartX + 4 * (nodeWidth + horizontalGap);
         group.others.forEach((node, idx) => {
           nodePositions.set(node.key, {
             x: columnX,
-            y: projectContentStartY + idx * (nodeHeight + verticalGap), // Also start at top
+            y: othersStartY + idx * (nodeHeight + verticalGap), // Also start at top
             projectKey,
             columnType: 'other'
           });
@@ -1239,7 +1656,7 @@ function App() {
         const othersHeight = group.others.length * (nodeHeight + verticalGap);
         const currentContentHeight2 = projectStartY - projectContentStartY;
         if (othersHeight > currentContentHeight2) {
-          projectStartY = projectContentStartY + othersHeight + 10;
+          projectStartY = othersStartY + othersHeight + 10;
         }
       }
       
@@ -1257,15 +1674,19 @@ function App() {
     });
 
     // Add external nodes in a separate section at the bottom
+    console.log('External nodes layout - currentY after all projects:', currentY, 'externalNodes:', externalNodes.length, 'swimlanes:', swimlanes.length);
+    
     if (externalNodes.length > 0 && showExternalNodes) {
       const extColorScheme = { bg: '#F4F5F7', border: '#6B778C' };
       const extSwimHeight = swimlaneHeaderHeight + swimlanePadding * 2 + 
         externalNodes.length * (nodeHeight + verticalGap);
       
       externalNodes.forEach((node, idx) => {
+        const nodeY = currentY + swimlaneHeaderHeight + swimlanePadding + idx * (nodeHeight + verticalGap);
+        console.log('Positioning external node', node.key, 'at Y:', nodeY);
         nodePositions.set(node.key, { 
           x: columnStartX, 
-          y: currentY + swimlaneHeaderHeight + swimlanePadding + idx * (nodeHeight + verticalGap),
+          y: nodeY,
           projectKey: 'EXTERNAL',
           columnType: 'external'
         });
@@ -1557,11 +1978,17 @@ function App() {
         edgeLabel = edge.label || '';
       }
 
+      // Log blocking edges to verify they're using the custom type
+      if (isBlocking) {
+        console.log('Creating blocking edge:', edge.from, '->', edge.to, 'label:', edgeLabel, 'type: blocking');
+      }
+
       return {
         id: `e-${edge.from}-${edge.to}-${edge.type}-${idx}`,
         source: edge.from,
         target: edge.to,
-        type: 'smoothstep',
+        // Use custom blocking edge type for blocking edges (positions label near source)
+        type: isBlocking ? 'blocking' : 'smoothstep',
         animated: animated,
         style: { 
           stroke: strokeColor, 
@@ -1587,7 +2014,7 @@ function App() {
     const allNodes = [...swimlaneNodes, ...nodes];
 
     return { flowNodes: allNodes, flowEdges: edges, projectSwimlanes: swimlanes };
-  }, [graphData, siteUrl, showExternalNodes, selectedProjects, selectedEpicStatuses, selectedStoryStatuses, selectedBugStatuses, getStatusColor, getStatusBorderColor, sprintColors]);
+  }, [graphData, siteUrl, showExternalNodes, selectedProjects, selectedTypes, selectedStatuses, showOverdueIssuesOnly, getStatusColor, getStatusBorderColor, sprintColors]);
 
   // React Flow state
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
@@ -1603,7 +2030,9 @@ function App() {
   const totalSwimlaneHeight = useMemo(() => {
     if (!projectSwimlanes.length) return 500;
     const lastSwimlane = projectSwimlanes[projectSwimlanes.length - 1];
-    return lastSwimlane ? lastSwimlane.y + lastSwimlane.height + 50 : 500;
+    const height = lastSwimlane ? lastSwimlane.y + lastSwimlane.height + 50 : 500;
+    console.log('Total swimlane height calculated:', height, 'from', projectSwimlanes.length, 'swimlanes');
+    return height;
   }, [projectSwimlanes]);
 
   return (
@@ -1631,53 +2060,9 @@ function App() {
         <h3 className="selection-title">🎯 Select Scope</h3>
 
         <div className="selection-row">
-          {/* Fix Versions Multi-Select Dropdown */}
-          <div className="form-group">
-            <label>Fix Version(s)</label>
-            {loadingFixVersions ? (
-              <div className="loading-text">
-                <span className="loading-spinner"></span>
-                Loading versions...
-              </div>
-            ) : fixVersions.length === 0 ? (
-              <div className="info-text">No fix versions found</div>
-            ) : (
-              <div className="multi-select-dropdown" ref={fixVersionsDropdownRef}>
-                <div 
-                  className="multi-select-trigger"
-                  onClick={() => setFixVersionsDropdownOpen(!fixVersionsDropdownOpen)}
-                >
-                  <span className="multi-select-text">
-                    {selectedFixVersions.length === 0 
-                      ? 'Select fix versions...' 
-                      : `${selectedFixVersions.length} version${selectedFixVersions.length > 1 ? 's' : ''} selected`}
-                  </span>
-                  <span className={`multi-select-arrow ${fixVersionsDropdownOpen ? 'open' : ''}`}>▼</span>
-                </div>
-                {fixVersionsDropdownOpen && (
-                  <div className="multi-select-options">
-                    {fixVersions.map(v => (
-                      <label key={v.id} className="multi-select-option">
-                        <input
-                          type="checkbox"
-                          checked={selectedFixVersions.includes(v.id)}
-                          onChange={() => handleFixVersionToggle(v.id)}
-                        />
-                        <span>
-                          {v.released ? '✅ ' : '🔜 '}
-                          {v.name} ({v.projectKey})
-                        </span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
           {/* Project Multi-Select Dropdown */}
           <div className="form-group">
-            <label>Project(s)</label>
+            <label>Projects (or Spaces)</label>
             {loadingProjects ? (
               <div className="loading-text">
                 <span className="loading-spinner"></span>
@@ -1694,12 +2079,29 @@ function App() {
                   <span className="multi-select-text">
                     {selectedProjects.length === 0 
                       ? 'Select projects...' 
-                      : `${selectedProjects.length} project${selectedProjects.length > 1 ? 's' : ''} selected`}
+                      : selectedProjects.length === projects.length
+                        ? 'All projects'
+                        : `${selectedProjects.length} project${selectedProjects.length > 1 ? 's' : ''} selected`}
                   </span>
                   <span className={`multi-select-arrow ${projectsDropdownOpen ? 'open' : ''}`}>▼</span>
                 </div>
                 {projectsDropdownOpen && (
                   <div className="multi-select-options">
+                    <label className="multi-select-option select-all-option">
+                      <input
+                        type="checkbox"
+                        checked={selectedProjects.length === projects.length && projects.length > 0}
+                        onChange={() => {
+                          if (selectedProjects.length === projects.length) {
+                            setSelectedProjects([]);
+                          } else {
+                            setSelectedProjects(projects.map(p => p.key));
+                          }
+                        }}
+                      />
+                      <span>Select All</span>
+                    </label>
+                    <div className="select-all-divider"></div>
                     {projects.map(p => (
                       <label key={p.id} className="multi-select-option">
                         <input
@@ -1716,44 +2118,59 @@ function App() {
             )}
           </div>
 
-          {/* Sprint Multi-Select Dropdown */}
+          {/* Type Multi-Select Dropdown */}
           <div className="form-group">
-            <label>Sprint(s)</label>
-            {loadingSprints ? (
+            <label>Type</label>
+            {(selectedFixVersions.length === 0 && selectedProjects.length === 0) ? (
+              <div className="info-text">Select fix version or project first</div>
+            ) : loadingStatuses ? (
               <div className="loading-text">
                 <span className="loading-spinner"></span>
-                Loading sprints...
+                Loading types...
               </div>
-            ) : (selectedProjects.length === 0 && selectedFixVersions.length === 0) ? (
-              <div className="info-text">Select a fix version or project first</div>
-            ) : sprints.length === 0 ? (
-              <div className="info-text">No sprints found</div>
+            ) : typeOptions.length === 0 ? (
+              <div className="info-text">No types found</div>
             ) : (
-              <div className="multi-select-dropdown" ref={sprintsDropdownRef}>
+              <div className="multi-select-dropdown" ref={typeDropdownRef}>
                 <div 
                   className="multi-select-trigger"
-                  onClick={() => setSprintsDropdownOpen(!sprintsDropdownOpen)}
+                  onClick={() => setTypeDropdownOpen(!typeDropdownOpen)}
                 >
                   <span className="multi-select-text">
-                    {selectedSprints.length === 0 
-                      ? 'Select sprints...' 
-                      : `${selectedSprints.length} sprint${selectedSprints.length > 1 ? 's' : ''} selected`}
+                    {selectedTypes.length === 0 
+                      ? 'Select types' 
+                      : selectedTypes.length === typeOptions.length
+                        ? 'All types'
+                        : `${selectedTypes.length} type${selectedTypes.length > 1 ? 's' : ''} selected`}
                   </span>
-                  <span className={`multi-select-arrow ${sprintsDropdownOpen ? 'open' : ''}`}>▼</span>
+                  <span className={`multi-select-arrow ${typeDropdownOpen ? 'open' : ''}`}>▼</span>
                 </div>
-                {sprintsDropdownOpen && (
+                {typeDropdownOpen && (
                   <div className="multi-select-options">
-                    {sprints.map(s => (
-                      <label key={s.sprintId} className="multi-select-option">
+                    <label className="multi-select-option select-all-option">
+                      <input
+                        type="checkbox"
+                        checked={selectedTypes.length === typeOptions.length && typeOptions.length > 0}
+                        onChange={() => {
+                          if (selectedTypes.length === typeOptions.length) {
+                            setSelectedTypes([]);
+                          } else {
+                            setSelectedTypes([...typeOptions]);
+                          }
+                          setTypeDropdownOpen(false);
+                        }}
+                      />
+                      <span>Select All</span>
+                    </label>
+                    <div className="select-all-divider"></div>
+                    {typeOptions.map(type => (
+                      <label key={type} className="multi-select-option">
                         <input
                           type="checkbox"
-                          checked={selectedSprints.includes(s.sprintId)}
-                          onChange={() => handleSprintToggle(s.sprintId)}
+                          checked={selectedTypes.includes(type)}
+                          onChange={() => handleTypeToggle(type)}
                         />
-                        <span>
-                          {s.state === 'active' ? '🟢 ' : s.state === 'future' ? '🔵 ' : '⚪ '}
-                          {s.label}
-                        </span>
+                        <span>{type}</span>
                       </label>
                     ))}
                   </div>
@@ -1762,9 +2179,9 @@ function App() {
             )}
           </div>
 
-          {/* Epic Status Multi-Select Dropdown */}
+          {/* Status Multi-Select Dropdown */}
           <div className="form-group">
-            <label>Epic Status</label>
+            <label>Status</label>
             {(selectedFixVersions.length === 0 && selectedProjects.length === 0) ? (
               <div className="info-text">Select fix version or project first</div>
             ) : loadingStatuses ? (
@@ -1772,166 +2189,47 @@ function App() {
                 <span className="loading-spinner"></span>
                 Loading statuses...
               </div>
-            ) : epicStatusOptions.length === 0 ? (
-              <div className="info-text">No epic statuses found</div>
+            ) : statusOptions.length === 0 ? (
+              <div className="info-text">No statuses found</div>
             ) : (
-              <div className="multi-select-dropdown" ref={epicStatusDropdownRef}>
+              <div className="multi-select-dropdown" ref={statusDropdownRef}>
                 <div 
                   className="multi-select-trigger"
-                  onClick={() => setEpicStatusDropdownOpen(!epicStatusDropdownOpen)}
+                  onClick={() => setStatusDropdownOpen(!statusDropdownOpen)}
                 >
                   <span className="multi-select-text">
-                    {selectedEpicStatuses.length === 0 
+                    {selectedStatuses.length === 0 
                       ? 'Select statuses' 
-                      : selectedEpicStatuses.length === epicStatusOptions.length
+                      : selectedStatuses.length === statusOptions.length
                         ? 'All statuses'
-                        : `${selectedEpicStatuses.length} status${selectedEpicStatuses.length > 1 ? 'es' : ''} selected`}
+                        : `${selectedStatuses.length} status${selectedStatuses.length > 1 ? 'es' : ''} selected`}
                   </span>
-                  <span className={`multi-select-arrow ${epicStatusDropdownOpen ? 'open' : ''}`}>▼</span>
+                  <span className={`multi-select-arrow ${statusDropdownOpen ? 'open' : ''}`}>▼</span>
                 </div>
-                {epicStatusDropdownOpen && (
+                {statusDropdownOpen && (
                   <div className="multi-select-options">
                     <label className="multi-select-option select-all-option">
                       <input
                         type="checkbox"
-                        checked={selectedEpicStatuses.length === epicStatusOptions.length && epicStatusOptions.length > 0}
+                        checked={selectedStatuses.length === statusOptions.length && statusOptions.length > 0}
                         onChange={() => {
-                          if (selectedEpicStatuses.length === epicStatusOptions.length) {
-                            setSelectedEpicStatuses([]);
+                          if (selectedStatuses.length === statusOptions.length) {
+                            setSelectedStatuses([]);
                           } else {
-                            setSelectedEpicStatuses([...epicStatusOptions]);
+                            setSelectedStatuses([...statusOptions]);
                           }
+                          setStatusDropdownOpen(false);
                         }}
                       />
                       <span>Select All</span>
                     </label>
                     <div className="select-all-divider"></div>
-                    {epicStatusOptions.map(status => (
+                    {statusOptions.map(status => (
                       <label key={status} className="multi-select-option">
                         <input
                           type="checkbox"
-                          checked={selectedEpicStatuses.includes(status)}
-                          onChange={() => handleEpicStatusToggle(status)}
-                        />
-                        <span>{status}</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Story Status Multi-Select Dropdown */}
-          <div className="form-group">
-            <label>Story Status</label>
-            {(selectedFixVersions.length === 0 && selectedProjects.length === 0) ? (
-              <div className="info-text">Select fix version or project first</div>
-            ) : loadingStatuses ? (
-              <div className="loading-text">
-                <span className="loading-spinner"></span>
-                Loading statuses...
-              </div>
-            ) : storyStatusOptions.length === 0 ? (
-              <div className="info-text">No story statuses found</div>
-            ) : (
-              <div className="multi-select-dropdown" ref={storyStatusDropdownRef}>
-                <div 
-                  className="multi-select-trigger"
-                  onClick={() => setStoryStatusDropdownOpen(!storyStatusDropdownOpen)}
-                >
-                  <span className="multi-select-text">
-                    {selectedStoryStatuses.length === 0 
-                      ? 'Select statuses' 
-                      : selectedStoryStatuses.length === storyStatusOptions.length
-                        ? 'All statuses'
-                        : `${selectedStoryStatuses.length} status${selectedStoryStatuses.length > 1 ? 'es' : ''} selected`}
-                  </span>
-                  <span className={`multi-select-arrow ${storyStatusDropdownOpen ? 'open' : ''}`}>▼</span>
-                </div>
-                {storyStatusDropdownOpen && (
-                  <div className="multi-select-options">
-                    <label className="multi-select-option select-all-option">
-                      <input
-                        type="checkbox"
-                        checked={selectedStoryStatuses.length === storyStatusOptions.length && storyStatusOptions.length > 0}
-                        onChange={() => {
-                          if (selectedStoryStatuses.length === storyStatusOptions.length) {
-                            setSelectedStoryStatuses([]);
-                          } else {
-                            setSelectedStoryStatuses([...storyStatusOptions]);
-                          }
-                        }}
-                      />
-                      <span>Select All</span>
-                    </label>
-                    <div className="select-all-divider"></div>
-                    {storyStatusOptions.map(status => (
-                      <label key={status} className="multi-select-option">
-                        <input
-                          type="checkbox"
-                          checked={selectedStoryStatuses.includes(status)}
-                          onChange={() => handleStoryStatusToggle(status)}
-                        />
-                        <span>{status}</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Bug Status Multi-Select Dropdown */}
-          <div className="form-group">
-            <label>Bug Status</label>
-            {(selectedFixVersions.length === 0 && selectedProjects.length === 0) ? (
-              <div className="info-text">Select fix version or project first</div>
-            ) : loadingStatuses ? (
-              <div className="loading-text">
-                <span className="loading-spinner"></span>
-                Loading statuses...
-              </div>
-            ) : bugStatusOptions.length === 0 ? (
-              <div className="info-text">No bug statuses found</div>
-            ) : (
-              <div className="multi-select-dropdown" ref={bugStatusDropdownRef}>
-                <div 
-                  className="multi-select-trigger"
-                  onClick={() => setBugStatusDropdownOpen(!bugStatusDropdownOpen)}
-                >
-                  <span className="multi-select-text">
-                    {selectedBugStatuses.length === 0 
-                      ? 'Select statuses' 
-                      : selectedBugStatuses.length === bugStatusOptions.length
-                        ? 'All statuses'
-                        : `${selectedBugStatuses.length} status${selectedBugStatuses.length > 1 ? 'es' : ''} selected`}
-                  </span>
-                  <span className={`multi-select-arrow ${bugStatusDropdownOpen ? 'open' : ''}`}>▼</span>
-                </div>
-                {bugStatusDropdownOpen && (
-                  <div className="multi-select-options">
-                    <label className="multi-select-option select-all-option">
-                      <input
-                        type="checkbox"
-                        checked={selectedBugStatuses.length === bugStatusOptions.length && bugStatusOptions.length > 0}
-                        onChange={() => {
-                          if (selectedBugStatuses.length === bugStatusOptions.length) {
-                            setSelectedBugStatuses([]);
-                          } else {
-                            setSelectedBugStatuses([...bugStatusOptions]);
-                          }
-                        }}
-                      />
-                      <span>Select All</span>
-                    </label>
-                    <div className="select-all-divider"></div>
-                    {bugStatusOptions.map(status => (
-                      <label key={status} className="multi-select-option">
-                        <input
-                          type="checkbox"
-                          checked={selectedBugStatuses.includes(status)}
-                          onChange={() => handleBugStatusToggle(status)}
+                          checked={selectedStatuses.includes(status)}
+                          onChange={() => handleStatusToggle(status)}
                         />
                         <span>{status}</span>
                       </label>
@@ -1948,7 +2246,8 @@ function App() {
             <div className="multi-select-dropdown" ref={moreFiltersDropdownRef}>
               <div 
                 className="multi-select-trigger"
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   setMoreFiltersDropdownOpen(!moreFiltersDropdownOpen);
                   setSelectedFieldForFilter(null);
                 }}
@@ -1961,14 +2260,17 @@ function App() {
                 <span className={`multi-select-arrow ${moreFiltersDropdownOpen ? 'open' : ''}`}>▼</span>
               </div>
               {moreFiltersDropdownOpen && (
-                <div className="multi-select-options more-filters-dropdown">
+                <div className="multi-select-options more-filters-dropdown" onClick={(e) => e.stopPropagation()}>
                   {selectedFieldForFilter ? (
                     // Show value input for selected field
                     <div className="filter-value-input">
                       <div className="filter-field-header">
                         <button 
                           className="back-button"
-                          onClick={() => setSelectedFieldForFilter(null)}
+                          onClick={() => {
+                            setSelectedFieldForFilter(null);
+                            setMoreFiltersDropdownOpen(false);
+                          }}
                         >
                           ← Back
                         </button>
@@ -2125,18 +2427,21 @@ function App() {
             </label>
           </div>
 
-          {/* Load Flow Button */}
+          {/* Load/Refresh Flow Button */}
           <div className="form-group action-group compact">
             <button
               className="btn btn-primary btn-compact"
               onClick={handleLoadFlow}
-              disabled={selectedSprints.length === 0 || loadingGraph}
+              disabled={selectedProjects.length === 0 || loadingGraph}
+              style={{ textAlign: 'left', justifyContent: 'flex-start', display: 'flex', alignItems: 'center', gap: '4px' }}
             >
               {loadingGraph ? (
                 <>
                   <span className="loading-spinner"></span>
                   Loading...
                 </>
+              ) : flowLoaded ? (
+                <>🔄 Refresh Flow</>
               ) : (
                 <>🚀 Load Flow</>
               )}
@@ -2163,46 +2468,64 @@ function App() {
 
         {/* Selection Summary */}
         {(selectedProjects.length > 0 || selectedFixVersions.length > 0 || selectedSprints.length > 0) && (
-          <div className="selection-summary">
-            <span className="summary-label">Selected:</span>
-            <span className="summary-stats">
-              {selectedFixVersions.length > 0 && `• ${selectedFixVersions.length} fix version${selectedFixVersions.length !== 1 ? 's' : ''} `}
-              • {selectedProjects.length} project{selectedProjects.length !== 1 ? 's' : ''}
-              • {selectedSprints.length} sprint{selectedSprints.length !== 1 ? 's' : ''}
-            </span>
-            {graphData && (
-              <>
-                <span className="summary-label" style={{ marginLeft: '12px' }}>Displayed:</span>
-                <span className="summary-stats">
-                  {(() => {
-                    // Count issue types from actual issue nodes (not swimlane headers/separators)
-                    const issueNodes = flowNodes.filter(n => n.type !== 'swimlaneHeader' && n.type !== 'swimlaneSeparator');
-                    const epicCount = issueNodes.filter(n => {
-                      const issueType = (n.data?.issueType || '').toLowerCase();
-                      return issueType === 'epic';
-                    }).length;
-                    const storyCount = issueNodes.filter(n => {
-                      const issueType = (n.data?.issueType || '').toLowerCase();
-                      return issueType === 'story' || issueType === 'task';
-                    }).length;
-                    const bugCount = issueNodes.filter(n => {
-                      const issueType = (n.data?.issueType || '').toLowerCase();
-                      return issueType === 'bug';
-                    }).length;
-                    const externalCount = issueNodes.filter(n => n.data?.isExternal).length;
-                    
-                    const parts = [];
-                    if (epicCount > 0) parts.push(`${epicCount} epic${epicCount !== 1 ? 's' : ''}`);
-                    if (storyCount > 0) parts.push(`${storyCount} ${storyCount !== 1 ? 'stories' : 'story'}`);
-                    if (bugCount > 0) parts.push(`${bugCount} bug${bugCount !== 1 ? 's' : ''}`);
-                    if (externalCount > 0) parts.push(`${externalCount} external`);
-                    
-                    return parts.length > 0 ? parts.join(', ') : 'No items';
-                  })()}
-                </span>
-              </>
-            )}
-            {/* Reset Button */}
+          <div className="selection-summary" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            {/* Left side: Displayed info */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {graphData && (
+                <>
+                  <span className="summary-label">Displayed:</span>
+                  <span className="summary-stats">
+                    {(() => {
+                      // Count issue types from actual issue nodes (not swimlane headers/separators)
+                      const issueNodes = flowNodes.filter(n => n.type !== 'swimlaneHeader' && n.type !== 'swimlaneSeparator');
+                      const epicCount = issueNodes.filter(n => {
+                        const issueType = (n.data?.issueType || '').toLowerCase();
+                        return issueType === 'epic';
+                      }).length;
+                      const storyCount = issueNodes.filter(n => {
+                        const issueType = (n.data?.issueType || '').toLowerCase();
+                        return issueType === 'story' || issueType === 'task';
+                      }).length;
+                      const bugCount = issueNodes.filter(n => {
+                        const issueType = (n.data?.issueType || '').toLowerCase();
+                        return issueType === 'bug';
+                      }).length;
+                      const externalCount = issueNodes.filter(n => n.data?.isExternal).length;
+                      
+                      const parts = [];
+                      if (epicCount > 0) parts.push(`${epicCount} epic${epicCount !== 1 ? 's' : ''}`);
+                      if (storyCount > 0) parts.push(`${storyCount} ${storyCount !== 1 ? 'stories' : 'story'}`);
+                      if (bugCount > 0) parts.push(`${bugCount} bug${bugCount !== 1 ? 's' : ''}`);
+                      if (externalCount > 0) parts.push(`${externalCount} external`);
+                      
+                      return parts.length > 0 ? parts.join(', ') : 'No items';
+                    })()}
+                  </span>
+                </>
+              )}
+            </div>
+            
+            {/* Right side: Action buttons */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {/* Overdue Issues Button */}
+              <button
+                className={`btn-overdue ${showOverdueIssuesOnly ? 'active' : ''}`}
+                onClick={() => setShowOverdueIssuesOnly(!showOverdueIssuesOnly)}
+                title="Filter to show only overdue issues (stories and bugs past due date)"
+                style={{ 
+                  background: showOverdueIssuesOnly ? '#FF5630' : '#FFF0ED', 
+                  color: showOverdueIssuesOnly ? 'white' : '#BF2600',
+                  border: '1px solid #FF5630',
+                  padding: '4px 8px',
+                  borderRadius: '4px',
+                  cursor: 'pointer',
+                  fontSize: '11px',
+                  fontWeight: showOverdueIssuesOnly ? 'bold' : 'normal'
+                }}
+              >
+                ⏰ Overdue Issues {showOverdueIssuesOnly ? '✓' : ''}
+              </button>
+              {/* Reset Button */}
             <button
               className="btn-reset"
               onClick={() => {
@@ -2210,26 +2533,18 @@ function App() {
                 setSelectedFixVersions([]);
                 setSelectedProjects([]);
                 setSelectedSprints([]);
-                setSelectedEpicStatuses([]);
-                setSelectedStoryStatuses([]);
-                setSelectedBugStatuses([]);
+                setSelectedTypes([]);
+                setSelectedStatuses([]);
                 setAdditionalFilters([]);
                 setSprints([]);
                 setGraphData(null);
-                setShowExternalNodes(true);
+                setShowExternalNodes(false);
+                setFlowLoaded(false);  // Reset flow loaded state on reset
+                setShowOverdueIssuesOnly(false);  // Reset overdue issues filter
               }}
               title="Reset all selections"
             >
               🔄 Reset
-            </button>
-            {/* Refresh Button */}
-            <button
-              className="btn-refresh"
-              onClick={handleLoadFlow}
-              disabled={selectedSprints.length === 0 || loadingGraph}
-              title="Refresh data while keeping selections"
-            >
-              {loadingGraph ? '⏳' : '🔃'} Refresh
             </button>
             
             {/* Save Config Button */}
@@ -2279,6 +2594,7 @@ function App() {
                   )}
                 </div>
               )}
+            </div>
             </div>
           </div>
         )}
@@ -2358,21 +2674,25 @@ function App() {
 
             {/* React Flow Graph with Swimlane Headers and Separators */}
             <div className="reactflow-wrapper">
-              <ReactFlow
-                nodes={nodes}
-                edges={edges}
-                onNodesChange={onNodesChange}
-                onEdgesChange={onEdgesChange}
-                fitView
-                fitViewOptions={{ padding: 0.2 }}
-                minZoom={0.1}
-                maxZoom={2}
-                attributionPosition="bottom-left"
-                style={{ height: totalSwimlaneHeight }}
-              >
-                <Controls />
-                <Background color="#DFE1E6" gap={16} />
-              </ReactFlow>
+              <ReactFlowProvider>
+                <ReactFlow
+                  nodes={nodes}
+                  edges={edges}
+                  onNodesChange={onNodesChange}
+                  onEdgesChange={onEdgesChange}
+                  edgeTypes={edgeTypes}
+                  fitView
+                  fitViewOptions={{ padding: 0.2 }}
+                  minZoom={0.1}
+                  maxZoom={2}
+                  attributionPosition="bottom-left"
+                  style={{ height: totalSwimlaneHeight }}
+                >
+                  <Controls />
+                  <Background color="#DFE1E6" gap={16} />
+                  <FitViewOnChange nodes={nodes} />
+                </ReactFlow>
+              </ReactFlowProvider>
             </div>
           </>
         ) : (
